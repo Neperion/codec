@@ -301,7 +301,10 @@ jpeg_writing := proc(a: std.mem.Allocator) -> bool {
     fine := image.jpeg.encode(a, pic&).ok orelse return false;
     defer a.free(fine);
     ok = ok and coarse.len < fine.len;
-    for p: in pic.pixels { p*.g = p*.r; p*.b = p*.r }
+    for p: in pic.pixels {
+        p*.g = p*.r;
+        p*.b = p*.r;
+    }
     ok = jpeg_round(a, "grey"&, pic&, .{ }, 1, 1.0) and ok;
     // every size around a unit of blocks, noise at the finest (its codes
     // are the longest) and the coarsest
@@ -388,9 +391,7 @@ work_through := proc(w: *Work, first: usize, wrong: *mut usize) {
 };
 
 thread_checks := proc(a: std.mem.Allocator) -> bool {
-    names := ["photo.png"&, "pal.png"&, "photo_420.jpg"&, "photo_444_progressive.jpg"&, "still.gif"&, "anim.gif"&, "photo.qoi"&, "photo.bmp"&,
-        "photo_rle.tga"&, "small.tga"&, "gray.tga"&, "icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "bright.hdr"&, "flat.hdr"&,
-        "photo_lossless.webp"&, "big_lossless.webp"&, "alpha_lossless.webp"&, "photo_lossy.webp"&, "big_lossy.webp"&, "alpha_lossy.webp"&, "anim_lossy.webp"&];
+    names := ["photo.png"&, "pal.png"&, "photo_420.jpg"&, "photo_444_progressive.jpg"&, "still.gif"&, "anim.gif"&, "photo.qoi"&, "photo.bmp"&, "photo_rle.tga"&, "small.tga"&, "gray.tga"&, "icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "bright.hdr"&, "flat.hdr"&, "photo_lossless.webp"&, "big_lossless.webp"&, "alpha_lossless.webp"&, "photo_lossy.webp"&, "big_lossy.webp"&, "alpha_lossy.webp"&, "anim_lossy.webp"&];
     files: [23]*[]u8 = undefined;
     for name: in names, i: in 0.. {
         path: [128]u8 = undefined;
@@ -645,8 +646,7 @@ main := proc() -> i32 {
         expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check(a, file, expect) { failed += 1 }
     }
-    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&,
-        "cut"&, "cut_end"&, "cut_restarts"&, "cut_progressive"&];
+    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&, "cut"&, "cut_end"&, "cut_restarts"&, "cut_progressive"&];
     for name: in jpegs {
         file_buf: [128]u8 = undefined;
         expect_buf: [128]u8 = undefined;
@@ -722,7 +722,10 @@ main := proc() -> i32 {
             println(f"qoi round trip: {file.len} bytes, {"ok"& if same else "DIFFERS"&}");
             if !same { failed += 1 }
         }
-        .err => why: do { println(f"qoi round trip: {why.describe()}"); failed += 1 }
+        .err => why: do {
+            println(f"qoi round trip: {why.describe()}");
+            failed += 1;
+        }
     }
     // for tests/make_images.py --check: Pillow reads what we write
     bmp_file := image.bmp.encode(a, pic&).ok orelse return 1;
@@ -760,7 +763,10 @@ main := proc() -> i32 {
     if !png_round(a, "rgb"&, big&, 2) { failed += 1 }
     for p: in big.pixels, i: in 0.. { p*.a = u8.truncate(i % 320) }
     if !png_round(a, "rgba"&, big&, 6) { failed += 1 }
-    for p: in big.pixels { p*.g = p*.r; p*.b = p*.r }
+    for p: in big.pixels {
+        p*.g = p*.r;
+        p*.b = p*.r;
+    }
     if !png_round(a, "grey+alpha"&, big&, 4) { failed += 1 }
     for p: in big.pixels { p*.a = 255 }
     if !png_round(a, "grey"&, big&, 0) { failed += 1 }

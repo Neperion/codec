@@ -1319,8 +1319,15 @@ open_in := proc(arena: *mut std.heap.ArenaAllocator, bytes: *[]u8) -> Result(Sou
     if packets.last >= 0 { frames = u64.bitcast(packets.last) - math.min(u64.bitcast(packets.last), base) }
     pcm := try floats(s, d.sizes[1] / 2 * d.channels);
     return Reader{
-        .rate = d.rate, .channels = u32.truncate(d.channels), .frames = frames, .base = base,
-        .packets = packets, .start = packets, .decoder = d, .pcm = pcm, .arena = arena*,
+        .rate = d.rate,
+        .channels = u32.truncate(d.channels),
+        .frames = frames,
+        .base = base,
+        .packets = packets,
+        .start = packets,
+        .decoder = d,
+        .pcm = pcm,
+        .arena = arena*,
     };
 };
 

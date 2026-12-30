@@ -9,8 +9,12 @@ export {
     encode,
 }
 
-add := proc(a: u8, b: u8) -> u8 { return u8.wrapping.add(a, b); };
-sub := proc(a: u8, b: u8) -> u8 { return u8.wrapping.sub(a, b); };
+add := proc(a: u8, b: u8) -> u8 {
+    return u8.wrapping.add(a, b);
+};
+sub := proc(a: u8, b: u8) -> u8 {
+    return u8.wrapping.sub(a, b);
+};
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
@@ -63,11 +67,19 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
             op := bytes[at]*;
             at += 1;
             if op == OP_RGB {
-                if at + 3 > end { a.free(image.pixels); return .truncated }
-                p.r = bytes[at]*; p.g = bytes[at + 1]*; p.b = bytes[at + 2]*;
+                if at + 3 > end {
+                    a.free(image.pixels);
+                    return .truncated;
+                }
+                p.r = bytes[at]*;
+                p.g = bytes[at + 1]*;
+                p.b = bytes[at + 2]*;
                 at += 3;
             } else if op == OP_RGBA {
-                if at + 4 > end { a.free(image.pixels); return .truncated }
+                if at + 4 > end {
+                    a.free(image.pixels);
+                    return .truncated;
+                }
                 p = .{ .r = bytes[at]*, .g = bytes[at + 1]*, .b = bytes[at + 2]*, .a = bytes[at + 3]* };
                 at += 4;
             } else if op & MASK == OP_INDEX {
@@ -77,7 +89,10 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
                 p.g = sub(add(p.g, (op >> 2) & 3), 2);
                 p.b = sub(add(p.b, op & 3), 2);
             } else if op & MASK == OP_LUMA {
-                if at >= end { a.free(image.pixels); return .truncated }
+                if at >= end {
+                    a.free(image.pixels);
+                    return .truncated;
+                }
                 second := bytes[at]*;
                 at += 1;
                 dg := sub(op & 0x3f, 32);

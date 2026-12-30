@@ -187,7 +187,9 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
                 dx := x + col;
                 if dx >= width { continue }
                 i := indices[usize.from(row) * usize.from(w) + usize.from(col)]*;
-                if transparent? => t: { if i == t { continue } }
+                if transparent? => t: {
+                    if i == t { continue }
+                }
                 canvas.pixels[usize.from(dy) * usize.from(width) + usize.from(dx)]* = palette[usize.from(i)];
             }
         }

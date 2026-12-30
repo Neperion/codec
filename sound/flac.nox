@@ -106,7 +106,6 @@ Bits.seek := proc(this: *mut Self, at: usize) {
     this*.count = 0;
 };
 
-
 Info := struct {
     rate: u32,
     channels: u32,
@@ -183,8 +182,15 @@ open := proc(a: Allocator, file: *[]u8) -> Result(SoundError, Reader) {
     work := a.alloc(i64, room).ok orelse return .out_of_memory;
     pcm := a.alloc(f32, room).ok orelse return types.freed(i64, a, work);
     return Reader{
-        .a = a, .rate = info.rate, .channels = info.channels, .frames = info.total if info.total > 0 else null,
-        .info = info, .bits = .{ .bytes = bytes, .at = at }, .first = at, .work = work, .pcm = pcm,
+        .a = a,
+        .rate = info.rate,
+        .channels = info.channels,
+        .frames = info.total if info.total > 0 else null,
+        .info = info,
+        .bits = .{ .bytes = bytes, .at = at },
+        .first = at,
+        .work = work,
+        .pcm = pcm,
     };
 };
 
@@ -354,8 +360,12 @@ frame := proc(b: *mut Bits, info: *Info, work: *mut []i64) -> Result(SoundError,
     left := work[0..usize.from(block)];
     right := work[room..room + usize.from(block)] if channels == 2 else left;
     switch layout {
-        8 do { for k: in 0..usize.from(block) { right[k]* = left[k]* - right[k]* } }
-        9 do { for k: in 0..usize.from(block) { left[k]* = left[k]* + right[k]* } }
+        8 do {
+            for k: in 0..usize.from(block) { right[k]* = left[k]* - right[k]* }
+        }
+        9 do {
+            for k: in 0..usize.from(block) { left[k]* = left[k]* + right[k]* }
+        }
         10 do {
             for k: in 0..usize.from(block) {
                 mid := left[k]* << 1 | (right[k]* & 1);

@@ -248,7 +248,9 @@ raw_sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
 };
 
 pixel := proc(row: *[]u8, x: usize, h: Header, palette: *[256]Rgba, key: ?[3]u16) -> Rgba {
-    hi := proc(v: u16) -> u8 { return u8.truncate(v >> 8); };
+    hi := proc(v: u16) -> u8 {
+        return u8.truncate(v >> 8);
+    };
     switch h.color {
         0 do {
             g := sample(row, x, h.depth);

@@ -173,11 +173,26 @@ Reader.block := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
         some: *[]f32 = std.mem.empty(f32);
         at: u64 = 0;
         switch this*.of {
-            .wav mut& => r: do { some = try r.next(); at = r*.at; }
-            .flac mut& => r: do { some = try r.next(); at = r*.at; }
-            .mpeg mut& => r: do { some = try r.next(); at = r*.at; }
-            .ogg mut& => r: do { some = try r.next(); at = r*.at; }
-            .opus mut& => r: do { some = try r.next(); at = r*.at; }
+            .wav mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .flac mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .mpeg mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .ogg mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .opus mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
         }
         n := u64.from(some.len) / u64.from(this*.channels);
         if n == 0 or at >= this*.skip { return some }

@@ -285,9 +285,7 @@ StreamDecoder.decode_frame := proc(this: *mut Self, data_in: ?*[]u8, pcm: *mut [
     len := bytes.len;
     ec := Range.start(bytes);
     transition := false;
-    if data != null and this*.prev_mode > 0
-            and ((mode == MODE_CELT and this*.prev_mode != MODE_CELT and !this*.prev_redundancy)
-                or (mode != MODE_CELT and this*.prev_mode == MODE_CELT)) {
+    if data != null and this*.prev_mode > 0 and ((mode == MODE_CELT and this*.prev_mode != MODE_CELT and !this*.prev_redundancy) or (mode != MODE_CELT and this*.prev_mode == MODE_CELT)) {
         transition = true;
     }
     if transition and mode == MODE_CELT {
@@ -426,8 +424,7 @@ StreamDecoder.decode_frame := proc(this: *mut Self, data_in: ?*[]u8, pcm: *mut [
 
 // opus_decode_native without FEC: one packet (`self_delimited` inside a
 // multistream packet) into `pcm`; the samples and, in `used`, the bytes.
-StreamDecoder.decode_packet := proc(this: *mut Self, data: *[]u8, self_delimited: bool, pcm: *mut []f32, frame_size: usize,
-        used: *mut usize) -> i32 {
+StreamDecoder.decode_packet := proc(this: *mut Self, data: *[]u8, self_delimited: bool, pcm: *mut []f32, frame_size: usize, used: *mut usize) -> i32 {
     if data.len == 0 {
         at: usize = 0;
         while at < frame_size {
@@ -437,7 +434,7 @@ StreamDecoder.decode_packet := proc(this: *mut Self, data: *[]u8, self_delimited
         }
         return i32.from(at);
     }
-    frames := Frames{};
+    frames := Frames{ };
     if !parse_packet(data, self_delimited, frames mut&) { return -4 }
     toc := frames.toc;
     packet_frame_size := toc_samples(toc);
@@ -482,9 +479,7 @@ read_head := proc(p: *[]u8) -> Result(SoundError, Head) {
     if p[8]* >= 16 {
         return .{ .unsupported = "an Ogg Opus header of a later version"& };
     }
-    h := Head{ .channels = usize.from(p[9]*), .pre_skip = usize.from(p[10]*) | usize.from(p[11]*) << 8,
-        .gain = i32.from(i16.bitcast(u16.from(p[16]*) | u16.from(p[17]*) << 8)),
-        .streams = 1, .coupled = 0, .mapping = [0].repeat(255) };
+    h := Head{ .channels = usize.from(p[9]*), .pre_skip = usize.from(p[10]*) | usize.from(p[11]*) << 8, .gain = i32.from(i16.bitcast(u16.from(p[16]*) | u16.from(p[17]*) << 8)), .streams = 1, .coupled = 0, .mapping = [0].repeat(255) };
     family := p[18]*;
     if h.channels == 0 {
         return .{ .corrupt = "an Ogg Opus header with no channels"& };
@@ -614,8 +609,7 @@ open_in := proc(arena: *mut std.heap.ArenaAllocator, bytes: *[]u8) -> Result(Sou
     packets := try ogg.open(s, bytes);
     head := try read_head((try packets mut&.next())? orelse return .truncated);
     if (try packets mut&.next()) == null { return .truncated }     // (the tags)
-    st := Streams{ .head = head, .decoders = s.alloc(*mut StreamDecoder, head.streams).ok orelse return .out_of_memory,
-        .buf = s.alloc(f32, MAX_FRAME * 2).ok orelse return .out_of_memory };
+    st := Streams{ .head = head, .decoders = s.alloc(*mut StreamDecoder, head.streams).ok orelse return .out_of_memory, .buf = s.alloc(f32, MAX_FRAME * 2).ok orelse return .out_of_memory };
     for k: in 0..head.streams {
         d := StreamDecoder.new(s, 2 if k < head.coupled else 1)? orelse return .out_of_memory;
         d*.decode_gain = head.gain;
@@ -638,8 +632,16 @@ open_in := proc(arena: *mut std.heap.ArenaAllocator, bytes: *[]u8) -> Result(Sou
     frames: ?u64 = null;
     if packets.last >= 0 { frames = u64.bitcast(packets.last) - math.min(u64.bitcast(packets.last), base + skip) }
     return Reader{
-        .rate = 48000, .channels = u32.truncate(head.channels), .frames = frames, .skip = skip, .base = base,
-        .packets = packets, .start = packets, .streams = st, .pcm = pcm, .arena = arena*,
+        .rate = 48000,
+        .channels = u32.truncate(head.channels),
+        .frames = frames,
+        .skip = skip,
+        .base = base,
+        .packets = packets,
+        .start = packets,
+        .streams = st,
+        .pcm = pcm,
+        .arena = arena*,
     };
 };
 

@@ -156,7 +156,9 @@ Reader.before := proc(this: *Self, granule: i64) -> ?Place {
         if le32(page, 14) != this*.serial or granule_of(page) == -1 { continue }
         if granule_of(page) > granule { break }
         packets: usize = 0;
-        for l: in segments_of(page) { if l* < 255 { packets += 1 } }
+        for l: in segments_of(page) {
+            if l* < 255 { packets += 1 }
+        }
         if goes_on(page) and packets > 0 { packets -= 1 }       // (its start is on another page)
         if packets > 0 { found = .{ .page = here, .packets = packets, .granule = granule_of(page) } }
     }

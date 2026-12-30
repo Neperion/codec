@@ -59,9 +59,7 @@ udiv := proc(n: i32, d: i32) -> i32 {
     return i32.bitcast(u32.bitcast(n) / u32.bitcast(d));
 };
 
-interp_bits2pulses := proc(start: i32, end: i32, skip_start: i32, bits1: *[21]i32, bits2: *[21]i32, thresh: *[21]i32,
-        cap: *[21]i32, total_in: i32, skip_rsv: i32, intensity_rsv_in: i32, dual_stereo_rsv_in: i32,
-        c: i32, lm: i32, ec: *mut Range, out: *mut Allocation) -> i32 {
+interp_bits2pulses := proc(start: i32, end: i32, skip_start: i32, bits1: *[21]i32, bits2: *[21]i32, thresh: *[21]i32, cap: *[21]i32, total_in: i32, skip_rsv: i32, intensity_rsv_in: i32, dual_stereo_rsv_in: i32, c: i32, lm: i32, ec: *mut Range, out: *mut Allocation) -> i32 {
     total := total_in;
     intensity_rsv := intensity_rsv_in;
     dual_stereo_rsv := dual_stereo_rsv_in;
@@ -227,8 +225,7 @@ interp_bits2pulses := proc(start: i32, end: i32, skip_start: i32, bits1: *[21]i3
     return coded_bands;
 };
 
-compute_allocation := proc(start: i32, end: i32, offsets: *[21]i32, cap: *[21]i32, alloc_trim: i32, total_in: i32,
-        c: i32, lm: i32, ec: *mut Range, out: *mut Allocation) {
+compute_allocation := proc(start: i32, end: i32, offsets: *[21]i32, cap: *[21]i32, alloc_trim: i32, total_in: i32, c: i32, lm: i32, ec: *mut Range, out: *mut Allocation) {
     total := math.max(total_in, 0);
     len: i32 = 21;
     skip_start := start;
@@ -307,8 +304,7 @@ compute_allocation := proc(start: i32, end: i32, offsets: *[21]i32, cap: *[21]i3
         bits1[k] = bits1j;
         bits2[k] = bits2j;
     }
-    out*.coded_bands = interp_bits2pulses(start, end, skip_start, bits1&, bits2&, thresh&, cap, total,
-        skip_rsv, intensity_rsv, dual_stereo_rsv, c, lm, ec, out);
+    out*.coded_bands = interp_bits2pulses(start, end, skip_start, bits1&, bits2&, thresh&, cap, total, skip_rsv, intensity_rsv, dual_stereo_rsv, c, lm, ec, out);
 };
 
 init_caps := proc(cap: *mut [21]i32, lm: i32, c: i32) {
@@ -372,8 +368,7 @@ unquant_fine_energy := proc(start: i32, end: i32, old: *mut [42]f32, fine_quant:
     }
 };
 
-unquant_energy_finalise := proc(start: i32, end: i32, old: *mut [42]f32, fine_quant: *[21]i32, fine_priority: *[21]i32,
-        bits_left_in: i32, ec: *mut Range, c_count: i32) {
+unquant_energy_finalise := proc(start: i32, end: i32, old: *mut [42]f32, fine_quant: *[21]i32, fine_priority: *[21]i32, bits_left_in: i32, ec: *mut Range, c_count: i32) {
     bits_left := bits_left_in;
     for prio: in 0..2 {
         i := start;
@@ -608,8 +603,7 @@ compute_qn := proc(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) ->
     return (qn + 1) >> 1 << 1;
 };
 
-Bands.compute_theta := proc(this: *mut Self, ec: *mut Range, out: *mut Split, n: i32, b: *mut i32, bb: i32, b0: i32,
-        lm: i32, stereo: bool, fill: *mut u32) {
+Bands.compute_theta := proc(this: *mut Self, ec: *mut Range, out: *mut Split, n: i32, b: *mut i32, bb: i32, b0: i32, lm: i32, stereo: bool, fill: *mut u32) {
     i := this*.i;
     pulse_cap := i32.from(tables.LOGN[usize.from(i)]) + lm * (1 << 3);
     offset := (pulse_cap >> 1) - (16 if stereo and n == 2 else 4);
@@ -753,8 +747,7 @@ get_pulses := proc(i: i32) -> i32 {
     return (8 + (i & 7)) << u32.bitcast((i >> 3) - 1);
 };
 
-Bands.quant_partition := proc(this: *mut Self, ec: *mut Range, x: usize, n_in: i32, b_in: i32, bb_in: i32, lowband: usize,
-        lm_in: i32, gain: f32, fill_in: u32) -> u32 {
+Bands.quant_partition := proc(this: *mut Self, ec: *mut Range, x: usize, n_in: i32, b_in: i32, bb_in: i32, lowband: usize, lm_in: i32, gain: f32, fill_in: u32) -> u32 {
     n := n_in;
     b := b_in;
     bb := bb_in;
@@ -764,7 +757,7 @@ Bands.quant_partition := proc(this: *mut Self, ec: *mut Range, x: usize, n_in: i
     i := this*.i;
     cm: u32 = 0;
     if lm != -1 and n > 2 and b > split_threshold(lm, i) {
-        sp := Split{};
+        sp := Split{ };
         n >>= 1;
         y := x + usize.from(n);
         lm -= 1;
@@ -840,8 +833,7 @@ Bands.quant_partition := proc(this: *mut Self, ec: *mut Range, x: usize, n_in: i
     return cm;
 };
 
-Bands.quant_band := proc(this: *mut Self, ec: *mut Range, x: usize, n: i32, b: i32, bb_in: i32, lowband_in: usize, lm: i32,
-        lowband_out: usize, gain: f32, lowband_scratch: usize, fill_in: u32) -> u32 {
+Bands.quant_band := proc(this: *mut Self, ec: *mut Range, x: usize, n: i32, b: i32, bb_in: i32, lowband_in: usize, lm: i32, lowband_out: usize, gain: f32, lowband_scratch: usize, fill_in: u32) -> u32 {
     n0 := n;
     bb := bb_in;
     n_b := udiv(n, bb);
@@ -904,13 +896,12 @@ Bands.quant_band := proc(this: *mut Self, ec: *mut Range, x: usize, n: i32, b: i
     return cm;
 };
 
-Bands.quant_band_stereo := proc(this: *mut Self, ec: *mut Range, x: usize, y: usize, n: i32, b_in: i32, bb: i32,
-        lowband: usize, lm: i32, lowband_out: usize, lowband_scratch: usize, fill_in: u32) -> u32 {
+Bands.quant_band_stereo := proc(this: *mut Self, ec: *mut Range, x: usize, y: usize, n: i32, b_in: i32, bb: i32, lowband: usize, lm: i32, lowband_out: usize, lowband_scratch: usize, fill_in: u32) -> u32 {
     b := b_in;
     fill := fill_in;
     if n == 1 { return this.quant_band_n1(ec, x, y, lowband_out) }
     orig_fill := fill;
-    sp := Split{};
+    sp := Split{ };
     this.compute_theta(ec, sp mut&, n, b mut&, bb, bb, lm, true, fill mut&);
     mid := (1.0 / 32768.0) * f32.from(sp.imid);
     side := (1.0 / 32768.0) * f32.from(sp.iside);
@@ -969,9 +960,7 @@ Bands.quant_band_stereo := proc(this: *mut Self, ec: *mut Range, x: usize, y: us
 
 // Decodes every band's shape into w[0..] (and w[N..] for the second
 // channel): quant_all_bands with resynthesis, as the decoder runs it.
-Bands.quant_all := proc(this: *mut Self, ec: *mut Range, start: i32, end: i32, stereo: bool, collapse: *mut [42]u8,
-        pulses: *[21]i32, short_blocks: bool, spread: i32, dual_stereo_in: bool, intensity: i32, tf_res: *[21]i32,
-        total_bits: i32, balance_in: i32, lm: i32, coded_bands: i32, seed: *mut u32) {
+Bands.quant_all := proc(this: *mut Self, ec: *mut Range, start: i32, end: i32, stereo: bool, collapse: *mut [42]u8, pulses: *[21]i32, short_blocks: bool, spread: i32, dual_stereo_in: bool, intensity: i32, tf_res: *[21]i32, total_bits: i32, balance_in: i32, lm: i32, coded_bands: i32, seed: *mut u32) {
     m := i32.from(1) << u32.bitcast(lm);
     um := usize.from(m);
     bb: i32 = m if short_blocks else 1;
@@ -1089,8 +1078,12 @@ FFT_STATES: [4]FftState = [
     FftState{ .factors = [5, 12, 3, 4, 4, 1, 0, 0, 0, 0], .shift = 3 },
 ];
 
-twr := proc(t: usize) -> f32 { return tables.FFT_TWIDDLES[2 * t]; };
-twi := proc(t: usize) -> f32 { return tables.FFT_TWIDDLES[2 * t + 1]; };
+twr := proc(t: usize) -> f32 {
+    return tables.FFT_TWIDDLES[2 * t];
+};
+twi := proc(t: usize) -> f32 {
+    return tables.FFT_TWIDDLES[2 * t + 1];
+};
 
 // Complex values k at f[o + 2k] (real) and f[o + 2k + 1].
 bfly2 := proc(f: *mut [4336]f32, o: usize, n: usize) {
@@ -1377,8 +1370,7 @@ mdct_backward := proc(freq: *[960]f32, at: usize, out: *mut [4336]f32, o: usize,
 COMB_GAINS: [9]f32 = [0.3066406250, 0.2170410156, 0.1296386719, 0.4638671875, 0.2680664062, 0.0, 0.7998046875, 0.1000976562, 0.0];
 
 // In place on x[o..o + n], reading back to x[o - t - 2].
-comb_filter := proc(x: *mut [4336]f32, o: usize, t0_in: i32, t1_in: i32, n: usize, g0: f32, g1: f32,
-        tapset0: i32, tapset1: i32, overlap_in: usize) {
+comb_filter := proc(x: *mut [4336]f32, o: usize, t0_in: i32, t1_in: i32, n: usize, g0: f32, g1: f32, tapset0: i32, tapset1: i32, overlap_in: usize) {
     if g0 == 0.0 and g1 == 0.0 { return }
     t0 := usize.from(math.max(t0_in, 15));
     t1 := usize.from(math.max(t1_in, 15));
@@ -1401,13 +1393,7 @@ comb_filter := proc(x: *mut [4336]f32, o: usize, t0_in: i32, t1_in: i32, n: usiz
         p := o + i;
         x0 := x[p - t1 + 2]*;
         f := tables.WINDOW[i] * tables.WINDOW[i];
-        x[p]* = x[p]*
-            + (1.0 - f) * g00 * x[p - t0]*
-            + (1.0 - f) * g01 * (x[p - t0 + 1]* + x[p - t0 - 1]*)
-            + (1.0 - f) * g02 * (x[p - t0 + 2]* + x[p - t0 - 2]*)
-            + f * g10 * x2
-            + f * g11 * (x1 + x3)
-            + f * g12 * (x0 + x4);
+        x[p]* = x[p]* + (1.0 - f) * g00 * x[p - t0]* + (1.0 - f) * g01 * (x[p - t0 + 1]* + x[p - t0 - 1]*) + (1.0 - f) * g02 * (x[p - t0 + 2]* + x[p - t0 - 2]*) + f * g10 * x2 + f * g11 * (x1 + x3) + f * g12 * (x0 + x4);
         x4 = x3;
         x3 = x2;
         x2 = x1;
@@ -1462,7 +1448,7 @@ Decoder := struct {
     background_log_e: [42]f32 = [0.0].repeat(42),
     freq: [960]f32 = [0.0].repeat(960),
     freq2: [960]f32 = [0.0].repeat(960),
-    bands: Bands = Bands{},
+    bands: Bands = Bands{ },
 };
 
 Decoder.init := proc(this: *mut Self, channels: i32) {
@@ -1552,8 +1538,7 @@ Decoder.denormalise := proc(this: *mut Self, x: usize, to_second: bool, log_e: u
     for j: in bound..n { freq[j]* = 0.0 }
 };
 
-Decoder.anti_collapse := proc(this: *mut Self, collapse: *[42]u8, lm: i32, c_count: i32, size: usize, start: i32, end: i32,
-        pulses: *[21]i32, seed_in: u32) {
+Decoder.anti_collapse := proc(this: *mut Self, collapse: *[42]u8, lm: i32, c_count: i32, size: usize, start: i32, end: i32, pulses: *[21]i32, seed_in: u32) {
     seed := seed_in;
     ulm := u32.bitcast(lm);
     for i: in start..end {
@@ -1715,7 +1700,7 @@ Decoder.decode := proc(this: *mut Self, ec: *mut Range, len: i32, frame_size: us
     bits := (len * 8 << 3) - i32.bitcast(ec.tell_frac()) - 1;
     anti_collapse_rsv: i32 = 1 << 3 if transient and lm >= 2 and bits >= (lm + 2) << 3 else 0;
     bits -= anti_collapse_rsv;
-    alloc := Allocation{};
+    alloc := Allocation{ };
     compute_allocation(start, end, offsets&, cap&, alloc_trim, bits, c_count, lm, ec, alloc mut&);
     unquant_fine_energy(start, end, this*.old_band_e mut&, alloc.ebits&, ec, c_count);
     for c: in 0..cc {
@@ -1724,9 +1709,7 @@ Decoder.decode := proc(this: *mut Self, ec: *mut Range, len: i32, frame_size: us
     }
     collapse: [42]u8 = [0].repeat(42);
     this*.bands.disable_inv = this*.disable_inv;
-    this*.bands mut&.quant_all(ec, start, end, c_count == 2, collapse mut&, alloc.pulses&, transient, spread,
-        alloc.dual_stereo, alloc.intensity, tf_res&, len * (8 << 3) - anti_collapse_rsv, alloc.balance, lm,
-        alloc.coded_bands, this*.rng mut&);
+    this*.bands mut&.quant_all(ec, start, end, c_count == 2, collapse mut&, alloc.pulses&, transient, spread, alloc.dual_stereo, alloc.intensity, tf_res&, len * (8 << 3) - anti_collapse_rsv, alloc.balance, lm, alloc.coded_bands, this*.rng mut&);
     anti_collapse_on := false;
     if anti_collapse_rsv > 0 { anti_collapse_on = ec.bits(1) != 0 }
     unquant_energy_finalise(start, end, this*.old_band_e mut&, alloc.ebits&, alloc.fine_priority&, len * 8 - ec.tell(), ec, c_count);
@@ -1742,11 +1725,9 @@ Decoder.decode := proc(this: *mut Self, ec: *mut Range, len: i32, frame_size: us
         o := c * MEM + 2048 - n;
         this*.pf_period = math.max(this*.pf_period, 15);
         this*.pf_period_old = math.max(this*.pf_period_old, 15);
-        comb_filter(this*.mem mut&, o, this*.pf_period_old, this*.pf_period, 120, this*.pf_gain_old, this*.pf_gain,
-            this*.pf_tapset_old, this*.pf_tapset, OVERLAP);
+        comb_filter(this*.mem mut&, o, this*.pf_period_old, this*.pf_period, 120, this*.pf_gain_old, this*.pf_gain, this*.pf_tapset_old, this*.pf_tapset, OVERLAP);
         if lm != 0 {
-            comb_filter(this*.mem mut&, o + 120, this*.pf_period, postfilter_pitch, n - 120, this*.pf_gain, postfilter_gain,
-                this*.pf_tapset, postfilter_tapset, OVERLAP);
+            comb_filter(this*.mem mut&, o + 120, this*.pf_period, postfilter_pitch, n - 120, this*.pf_gain, postfilter_gain, this*.pf_tapset, postfilter_tapset, OVERLAP);
         }
     }
     this*.pf_period_old = this*.pf_period;
@@ -1803,7 +1784,6 @@ Decoder.deemphasis := proc(this: *mut Self, n: usize, pcm: *mut []f32) {
         this*.preemph[c] = mm;
     }
 };
-
 
 // ---------------------------------------------------------------- concealment (celt_decode_lost, pitch.c, celt_lpc.c)
 
