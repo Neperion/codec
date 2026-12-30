@@ -1,8 +1,8 @@
-// media.sound: sound files read and written, in Nox: WAV, FLAC, Ogg
-// Vorbis, Ogg Opus and MPEG audio (MP3, MP2; read), WAV (write). Usable without the rest of the media
-// library.
+// codec.sound: sound files read and written, in Nox: WAV, FLAC, Ogg
+// Vorbis, Ogg Opus and MPEG audio (MP3, MP2; read), WAV (write). Usable
+// without the rest of codec.
 //
-//     sound := import("media/sound.nox");
+//     sound := import("codec/sound.nox");
 //     clip := try sound.decode(a, bytes);      // the format from its first bytes
 //     defer clip mut&.drop(a);
 //     clip.samples: interleaved f32 from -1 to 1, clip.channels a frame
@@ -14,7 +14,6 @@ flac_codec := import("sound/flac.nox");
 vorbis_codec := import("sound/vorbis.nox");
 mp3_codec := import("sound/mp3.nox");
 opus_codec := import("sound/opus.nox");
-mixer := import("sound/mixer.nox");
 
 export {
     Sound,
@@ -27,9 +26,6 @@ export {
     vorbis,
     mp3,
     opus,
-    Mixer,
-    Play,
-    VoiceId,
 }
 
 Sound := types.Sound;
@@ -40,9 +36,6 @@ flac := flac_codec;
 vorbis := vorbis_codec;
 mp3 := mp3_codec;
 opus := opus_codec;
-Mixer := mixer.Mixer;
-Play := mixer.Play;
-VoiceId := mixer.VoiceId;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {

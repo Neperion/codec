@@ -118,6 +118,28 @@ test_hdr := proc() -> Result(Error) {
     ]&);
 };
 
+// A file's size from its first bytes, for every format.
+test_info := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        _ = image.info(input);
+        return .ok;
+    }, .{ .name = "info"&, .max_len = 16384, .seeds = [
+        file("images/pal.png"),
+        file("images/rotated.jpg"),
+        file("images/photo_420_progressive.jpg"),
+        file("images/still.gif"),
+        file("images/photo_lossy.webp"),
+        file("images/small_lossless.webp"),
+        file("images/anim_lossy.webp"),
+        file("images/small.qoi"),
+        file("images/small.bmp"),
+        file("images/small.tga"),
+        file("images/classic.ico"),
+        file("images/pointer.cur"),
+        file("images/flat.hdr"),
+    ]& });
+};
+
 test_wav := proc() -> Result(Error) {
     return damaged("wav"&, sound.wav.decode, [
         file("sounds/stereo8.wav"),

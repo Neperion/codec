@@ -1,0 +1,16 @@
+// codec: files of pictures and sound read and written, in Nox alone.
+//
+//     codec := import("codec");
+//     pic := try codec.image.decode(a, bytes);
+//     clip := try codec.sound.decode(a, bytes);
+//
+// Each part stands alone too (`import("codec/image.nox")`), and a program
+// holds only the formats it names: `image.png.decode` brings PNG,
+// `image.decode` every format.
+image := import("image.nox");
+sound := import("sound.nox");
+
+export {
+    image,
+    sound,
+}

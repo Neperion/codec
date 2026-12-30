@@ -1,4 +1,4 @@
-// What every codec of media.sound reads into and writes from.
+// What every codec of codec.sound reads into and writes from.
 std := import("std.nox");
 using std.prelude;
 

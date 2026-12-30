@@ -1,0 +1,215 @@
+# codec
+
+Pictures and sound files read and written, in [Nox](https://github.com/Neperion/nox)
+alone: no C library behind it, the same code on Linux, Windows, macOS and
+in a page. A program holds only the formats it names.
+
+```nox
+codec := import("codec");
+pic := try codec.image.decode(a, bytes);        // PNG, JPEG, GIF, WebP, QOI, BMP, TGA, ICO/CUR or HDR, from its first bytes
+defer pic mut&.drop(a);
+file := try codec.image.jpeg.encode(a, pic&);
+clip := try codec.sound.decode(a, song);        // WAV, FLAC, Ogg Vorbis, Opus, MP3 or MP2
+defer clip mut&.drop(a);
+```
+
+| | Read | Written |
+|---|---|---|
+| PNG | every colour type and depth, palettes, tRNS, interlaced | compressed, in the smallest colour layout |
+| JPEG | baseline and progressive, grey, YCbCr, RGB, CMYK, turned by its EXIF | baseline, any quality |
+| GIF | with its animation | |
+| WebP | lossy, lossless, opacity, animations | |
+| QOI, BMP, TGA, ICO/CUR, Radiance HDR | yes | yes |
+| WAV | PCM 8/16/24/32, float | 16-bit or float |
+| FLAC | every bit depth up to 32 | |
+| Ogg Vorbis | any channels, as libvorbis decodes it | |
+| Ogg Opus | SILK, CELT and hybrid, up to 255 channels, as libopus decodes it | |
+| MP3, MP2 | MPEG-1, 2 and 2.5, Layers I to III, as minimp3 decodes them, gapless | |
+
+The windows, input, fonts and the mixer that plays sounds are in
+[media](https://github.com/Neperion/media), which has these as
+`media.image` and `media.sound`.
+
+## Getting started
+
+You need [Nox](https://github.com/Neperion/nox) (its README says how to
+install it or build it from source). Add codec to your project's
+`build.nox`, with the commit you want:
+
+```sh
+nox fetch --save codec https://github.com/Neperion/codec/archive/COMMIT.tar.gz
+```
+
+Then `import("codec")`, or one part of it alone: `import("codec/image.nox")`,
+`import("codec/sound.nox")`.
+
+## Pictures
+
+```nox
+image := import("codec/image.nox");
+bytes := try std.fs.read_file(s, a, "sprites.png"&);
+pic := try image.decode(a, bytes);
+defer pic mut&.drop(a);
+// pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
+file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
+anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in seconds), .loops (0: forever)
+defer anim mut&.drop(a);                    // image.webp.decode_frames the same
+icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
+sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
+small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
+photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
+thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
+about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
+```
+
+Pictures can be read and written on any number of threads at once, each
+call with an allocator its thread may use.
+
+- `image.resize` makes a picture of the size given, stretched if the
+  shapes differ. Both sizes cover the same area: smaller, a pixel is the
+  average of the area it covers, with parts of pixels at its edges;
+  larger, it is between the nearest pixels' middles (bilinear). Each
+  direction goes by its own rule. Averages are of the sRGB values, weighted
+  by opacity, and exact until they are rounded once, so one colour stays
+  that colour. A 12-megapixel photo to half its size: about 0.07 s
+  (-O fast).
+- `image.info` gives the size `decode` would, and the EXIF orientation it
+  turns a JPEG by (5 to 8: the sides change places; `width` and `height`
+  are those of the upright picture). The first 128 KB of a file are nearly
+  always enough; `.truncated` asks for more. To plan memory: `decode` takes
+  at most 12 bytes a pixel for a JPEG while it works, and the picture it
+  gives is 4.
+- PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
+  and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
+  the fixed codes or with its own, whichever is smallest), in the smallest
+  colour layout the pixels allow (a palette for 256 colours or fewer,
+  grey, no opacity channel when all are opaque), each row with the filter
+  libpng's heuristic picks. Within 1 to 4 % of zlib's sizes; a 1080p
+  picture in about 1.4 s at `.default`, 0.3 s at `.fast` (-O fast).
+  `image.deflate.zlib`/`deflate` are there for other uses.
+- WebP: lossless (every transform, colour cache, codes per tile) and lossy
+  (VP8 key frames: both loop filters, segments, all partitions; chroma
+  upsampled as libwebp's "fancy" upsampler), opacity beside lossy
+  pictures (plain or lossless, with its filters), animations composed as
+  libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
+  1080p picture in about 40 ms (-O fast). VP8's tables come from libwebp
+  (`image/LICENSE-libwebp`).
+- TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
+  not, any corner first; written run-length coded with a TGA 2 footer.
+  Opacity is what the file says, 0 all over too; 32-bit files whose
+  header has no opacity bits are opaque when those bytes are all 0.
+  TGA has no magic number, so `decode` tries it last, when its header
+  makes sense.
+- ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
+  `entries` lists the sizes; written with PNG pictures.
+- Radiance HDR: run-length coded (new and old) and flat rows, any
+  direction; written run-length coded from `image.FloatImage`.
+
+- JPEG: baseline and progressive, any chroma subsampling (smoothly
+  upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
+  inverted ones too), turned upright by its EXIF orientation. Within 3
+  levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
+  0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
+  A file cut short gives what there is of its picture, as libjpeg does
+  (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
+  refuses it with `.truncated`.
+- JPEG is written baseline, with the standard's tables at a `quality` of 1
+  to 100 as libjpeg scales them and the colours at half size (4:2:0) or
+  whole (`.chroma = .full`, 4:4:4: for coloured text and thin lines); a
+  picture of greys without colours; opacity left out. Files are no bigger
+  than libjpeg's and as near to the picture; 1080p in about 23 ms (-O
+  fast).
+- GIF: `decode` gives the first frame; `decode_frames` every frame as it
+  is seen (disposal, transparency, interlacing, local palettes), with
+  browsers' timing (a delay under 20 ms plays as 100 ms).
+
+## Sound
+
+```nox
+sound := import("codec/sound.nox");
+clip := try sound.decode(a, try std.fs.read_file(s, a, "step.ogg"&));
+defer clip mut&.drop(a);
+// clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
+file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
+```
+
+Ogg Vorbis comes out as libvorbis gives it (to float rounding on the
+tests), about 800 times faster than real time for stereo at 44.1 kHz
+(`-O fast`). Floor 0, which encoders stopped writing in 2001, follows
+the specification but no file tests it.
+
+MP3 (and MP2, and Layer I) is a port of [minimp3](https://github.com/lieff/minimp3)
+(CC0, `sound/LICENSE-minimp3`) and gives its samples bit for bit: on the
+test files and on the ISO conformance streams (Layers I, II and III,
+free format, block switching, intensity stereo); 10,000 broken files
+give samples or an error, never a crash. ID3 and APE tags are
+skipped; the encoder delay and padding in a LAME/Xing tag are cut, so a
+file is as long as what was encoded (as ffmpeg gives it). A stream that
+goes from stereo to mono keeps its first frame's channels (where minimp3
+stops). A 3-minute
+192 kbps song decodes in about 170 ms (`-O fast`), as fast as minimp3's
+C without its SIMD code.
+
+Opus is a port of libopus 1.5.2's float decoder (BSD, `sound/LICENSE-libopus`)
+and gives its samples bit for bit: speech (SILK, at 8 to 16 kHz inside),
+music (CELT) and both at once (hybrid), frames of 2.5 to 60 ms and packets
+of up to 120 ms, mono, stereo and multichannel streams (mapping families
+0, 1, 2 and 255: 5.1, 7.1, ambisonics), the cross-fades and redundant
+frames where a stream changes mode, lost packets (a packet of one byte, as
+DTX writes, or none) concealed as libopus conceals them, the header's
+output gain, the pre-skip and the end trimmed to the last granule. Sound
+comes out at 48 kHz, the rate Opus works at. 26,000 broken files give
+samples or an error, never a crash. A 3-minute stereo song at 128 kbps
+decodes in about 0.5 s (`-O fast`), as fast as libopus's plain C.
+Not read: the in-band FEC copies (only useful to a stream that knows a
+packet is lost before the next one comes, not to a file) and the deep
+learning concealment of libopus 1.5's optional DRED/LPCNet.
+
+## Files that are damaged
+
+A file that isn't what it says gives an error (`.truncated`, `.corrupt`,
+`.unsupported`, ...: `e.describe()` says it in words) or what could be read
+of it. It never ends the program or reads past its bytes: every decoder is
+fuzzed (`tests/decoders_fuzz.nox`). A small file can still ask for a large
+picture, up to 268 million pixels; `image.info` gives the size first.
+
+## Layout
+
+- `codec.nox`: both parts under one name.
+- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
+- `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
+- `tests/image_test.nox`: every format against pictures written by Pillow and
+  ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
+  loops, HDR within 3 levels of the floats read in Python), JPEGs cut
+  short against djpeg's pictures and at every byte, what the
+  encoders write read back (PNG in each colour layout, JPEG at each size
+  around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision),
+  and all of it on four threads at once (`tests/make_images.py` makes
+  them; `--check` has Pillow read back what the test wrote).
+- `tests/sound_test.nox`: WAV and FLAC files written by ffmpeg (`tests/sounds/`)
+  against the samples Python's `wave` module reads (the `.f32` files), 32-bit
+  FLACs whose channels' difference has 33 bits (`tests/make_flac.py`), Ogg
+  Vorbis files (libvorbis at q0 and q4, 5.1, and ffmpeg's own encoder)
+  against libvorbis's output, MP3s from LAME (MPEG-1, 2, 2.5; joint, plain,
+  mono, VBR, no tag) and MP2s against ffmpeg's (the `.s16` files;
+  `tests/make_mpeg_audio.py` makes them), Opus files from libopus (each
+  mode, 2.5 to 60 ms frames, mono, stereo, 5.1, lost packets, an output
+  gain, modes switching) against libopus 1.5.2's output (`tests/make_opus.py`
+  with `tests/opus_ref.c`), an MP3 between ID3 tags, and a WAV round trip.
+- `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
+  codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
+  `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+
+From the repository's root:
+
+```sh
+nox run tests/image_test.nox
+nox run tests/sound_test.nox
+nox test tests/decoders_fuzz.nox
+```
+
+## Licence
+
+MIT, as Nox. Ported parts keep their own: VP8's tables from libwebp (BSD,
+`image/LICENSE-libwebp`), MP3 from minimp3 (CC0, `sound/LICENSE-minimp3`),
+Opus from libopus (BSD, `sound/LICENSE-libopus`).

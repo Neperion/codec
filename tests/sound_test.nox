@@ -1,4 +1,4 @@
-// media.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
+// codec.sound: WAV and FLAC files made by ffmpeg (tests/sounds/), against
 // the samples Python's wave module reads from the WAVs (the .f32 files),
 // and 32-bit FLAC files (tests/make_flac.py) against what they were made of;
 // Ogg Vorbis files against what libvorbis decodes from them, MP3 and MP2

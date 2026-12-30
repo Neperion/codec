@@ -71,7 +71,7 @@ Image.at := proc(this: *Self, x: u32, y: u32) -> Rgba {
 };
 
 // The pixels as 0xRRGGBB, over `background` where they are see-through
-// (what media's Window.present shows).
+// (what a window of the media library shows).
 Image.to_rgb := proc(this: *Self, out: *mut []u32, background: Rgba) {
     for p: in this*.pixels, o: in out {
         a := u32.from(p*.a);

@@ -1,7 +1,7 @@
 # LF everywhere, so checkouts on Windows match
 * text=auto eol=lf
 
-# test data and fonts
+# test data
 tests/testdata/** binary
 *.png binary
 *.bmp binary
@@ -12,5 +12,13 @@ tests/testdata/** binary
 *.wav binary
 *.flac binary
 *.ogg binary
-*.ttf binary
-*.otf binary
+*.jpg binary
+*.gif binary
+*.webp binary
+*.tga binary
+*.ico binary
+*.cur binary
+*.hdr binary
+*.mp2 binary
+*.mp3 binary
+*.opus binary

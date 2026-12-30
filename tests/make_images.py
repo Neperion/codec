@@ -11,7 +11,7 @@ if sys.argv[1:] == ["--check"]:
         got = Image.open(os.path.join(here, f"out.{kind}")).convert("RGBA").tobytes()
         print(f"out.{kind}:", "ok" if got == want else "DIFFERS")
         bad += got != want
-    # JPEG: Pillow reads the pixels media.image itself reads (3 levels off
+    # JPEG: Pillow reads the pixels codec.image itself reads (3 levels off
     # at most), in the colour layouts asked for
     from PIL import ImageChops
     for name, mode in [("out_half", "RGB"), ("out_full", "RGB"), ("out_grey", "L")]:
@@ -105,26 +105,6 @@ def strip_tables(src, name):
     open(path, "wb").write(out)
     open(path + ".rgba", "wb").write(open(src + ".rgba", "rb").read())
 strip_tables(os.path.join(here, "photo_420.jpg"), "photo_mjpeg")
-# a webcam's 1280x720 Motion JPEG picture (4:2:2, no tables) for
-# tests/fake_camera.c
-def camera_picture():
-    import io
-    im = Image.new("RGB", (1280, 720))
-    d = ImageDraw.Draw(im)
-    for x in range(0, 1280, 8):
-        d.rectangle([x, 0, x + 7, 719], fill=(x * 255 // 1280, 96, 255 - x * 255 // 1280))
-    d.ellipse([480, 200, 800, 520], fill=(250, 220, 40))
-    b = io.BytesIO()
-    im.save(b, "JPEG", quality=50, subsampling=1)
-    data = b.getvalue()
-    out, at = bytearray(data[:2]), 2
-    while data[at + 1] != 0xda:
-        length = data[at + 2] << 8 | data[at + 3]
-        if data[at + 1] != 0xc4:
-            out += data[at:at + 2 + length]
-        at += 2 + length
-    out += data[at:]
-    open(os.path.join(here, "camera_720p.mjpg"), "wb").write(out)
 if shutil.which("jpegtran"):
     # restart markers (libjpeg-turbo's jpegtran)
     for name, args in [("restarts", ["-restart", "1"]), ("restarts_progressive", ["-restart", "2B", "-progressive"])]:
@@ -146,7 +126,7 @@ if shutil.which("djpeg"):
 # (frames over a smaller area, each disposal), every frame's pixels in turn
 from PIL import ImageDraw, ImageSequence
 def clear(f):
-    # see-through pixels are (0, 0, 0, 0) in media.image, whatever colour
+    # see-through pixels are (0, 0, 0, 0) in codec.image, whatever colour
     # the palette gives them
     b = bytearray(f.convert("RGBA").tobytes())
     for i in range(0, len(b), 4):
@@ -358,4 +338,3 @@ for name, kw in [("anim_lossless", {"lossless": True}), ("anim_lossy", {"quality
     frames = [f.convert("RGBA").tobytes() for f in ImageSequence.Iterator(Image.open(path))]
     open(path + ".rgba", "wb").write(b"".join(frames))
 print("written to", here)
-camera_picture()

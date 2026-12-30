@@ -1,4 +1,4 @@
-// media.image: reads the files in tests/images/ (made by tests/make_images.py
+// codec.image: reads the files in tests/images/ (made by tests/make_images.py
 // with Pillow) and checks their pixels against the .rgba files beside
 // them (JPEG within 3 levels of libjpeg's; GIF every frame); every format
 // it writes written and read back; all of it on several threads at once.

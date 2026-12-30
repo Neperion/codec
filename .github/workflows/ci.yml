@@ -1,0 +1,46 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: codec
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true'
+        run: cd nox && sh bootstrap/build.sh
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Tests
+        working-directory: codec
+        run: |
+          nox run tests/image_test.nox
+          nox run tests/sound_test.nox
+          nox test tests/decoders_fuzz.nox
+      - name: Tests, optimized
+        working-directory: codec
+        run: |
+          nox run -O fast tests/image_test.nox
+          nox run -O fast tests/sound_test.nox
+      - name: Search for files a decoder fails on
+        # (once a week: what it finds has nothing to do with a push)
+        if: github.event_name == 'schedule'
+        working-directory: codec
+        run: nox test tests/decoders_fuzz.nox --fuzz=2m
