@@ -592,6 +592,33 @@ rows_check := proc(a: std.mem.Allocator, name: *str) -> bool {
     return same;
 };
 
+// A PNG read a few rows at a time: the same pixels as in one go.
+png_rows_check := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    whole := image.png.decode(a, bytes).ok orelse return false;
+    defer whole mut&.drop(a);
+    d := image.png.open(a, bytes).ok orelse return false;
+    defer d mut&.drop();
+    if d.width != whole.width or d.height != whole.height { return false }
+    width := usize.from(d.width);
+    some := a.alloc(image.Rgba, width * 7).ok orelse return false;
+    defer a.free(some);
+    y: usize = 0;
+    same := true;
+    size: usize = 1;
+    while true {
+        n := d mut&.rows(some[0..size * width]).ok orelse return false;
+        if n == 0 { break }
+        same = same and std.mem.bytes_of(some[0..n * width]).eq(std.mem.bytes_of(whole.pixels[y * width..(y + n) * width]));
+        y += n;
+        size = size % 7 + 1;
+    }
+    same = same and y == usize.from(d.height);
+    println(f"{name} by rows: {"ok"& if same else "DIFFERS"&}");
+    return same;
+};
+
 // A JPEG read at a half, a quarter and an eighth of its size, a few rows at
 // a time, against libjpeg's.
 smaller_check := proc(a: std.mem.Allocator, name: *str) -> bool {
@@ -653,6 +680,11 @@ main := proc() -> i32 {
         file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
         expect := f"tests/images/{name}.jpg.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check_near(a, file, expect) { failed += 1 }
+    }
+    for name: in ["photo"&, "photo16"&, "alpha_interlaced"&, "pal"&, "bw"&, "la"&] {
+        file_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.png".write_to(file_buf mut&).ok orelse return 1;
+        if !png_rows_check(a, file) { failed += 1 }
     }
     for name: in ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "restarts"&, "cut"&, "cut_progressive"&] {
         file_buf: [128]u8 = undefined;

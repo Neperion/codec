@@ -17,6 +17,7 @@ export {
 
 Sound := types.Sound;
 SoundError := types.SoundError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 math := std.math;
 
@@ -146,7 +147,13 @@ Codebook.vector := proc(this: *Self, e: u32) -> *[]f32 {
     return this*.vectors[at..at + this*.dimensions];
 };
 
-read_codebook := proc(s: Allocator, b: *mut Bits) -> Result(SoundError, Codebook) {
+// What the codebooks of a file may take altogether, in numbers of 4 bytes:
+// forty times what libvorbis writes. (A few bytes can ask for 2^24 entries.)
+ROOM: usize = 1 << 22;
+TOO_BIG := SoundError{ .unsupported = "Vorbis codebooks larger than any encoder writes"& };
+
+// `room`: what is left of ROOM.
+read_codebook := proc(s: Allocator, b: *mut Bits, room: *mut usize) -> Result(SoundError, Codebook) {
     if b.read(24) != 0x56_4342 {
         return .{ .corrupt = "a Vorbis codebook without its sync pattern"& };
     }
@@ -155,6 +162,8 @@ read_codebook := proc(s: Allocator, b: *mut Bits) -> Result(SoundError, Codebook
     if dimensions == 0 or entries == 0 {
         return .{ .corrupt = "a Vorbis codebook without entries"& };
     }
+    if entries > room* / 3 { return TOO_BIG }
+    room* -= entries * 3;
     lengths := s.alloc(u8, entries).ok orelse return .out_of_memory;
     if !b.flag() {
         sparse := b.flag();
@@ -182,9 +191,8 @@ read_codebook := proc(s: Allocator, b: *mut Bits) -> Result(SoundError, Codebook
         bits := b.read(4) + 1;
         sequence := b.flag();
         count := lookup1_values(entries, dimensions) if lookup == 1 else entries * dimensions;
-        if count > 1 << 24 or entries * dimensions > 1 << 26 {
-            return .too_large;
-        }
+        if dimensions > room* / entries { return TOO_BIG }
+        room* -= entries * dimensions;
         values := s.alloc(u32, count).ok orelse return .out_of_memory;
         for x: in values { x* = b.read(bits) }
         vectors = s.alloc(f32, entries * dimensions).ok orelse return .out_of_memory;
@@ -894,8 +902,9 @@ Decoder.new := proc(s: Allocator, packets: *mut ogg.Reader) -> Result(SoundError
     // setup
     bits = try header(packets, 5);
     books := s.alloc(Codebook, usize.from(b.read(8)) + 1).ok orelse return .out_of_memory;
+    room := ROOM;
     for book: in books {
-        book* = try read_codebook(s, b);
+        book* = try read_codebook(s, b, room mut&);
     }
     for _ in 0..usize.from(b.read(6)) + 1 {
         if b.read(16) != 0 {
@@ -1266,10 +1275,10 @@ Decoder.partitions := proc(this: *mut Self, r: *Residue, b: *mut Bits, vectors: 
 };
 
 // Reads a whole Ogg Vorbis file; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     r := try open(a, bytes);
     defer r mut&.drop();
-    return types.whole(Reader, a, r mut&);
+    return types.whole(Reader, a, r mut&, bytes.len, limits);
 };
 
 // An Ogg Vorbis file read a block at a time.

@@ -21,6 +21,7 @@ export {
 
 Sound := types.Sound;
 SoundError := types.SoundError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 HDR_SIZE: usize = 4;
@@ -1473,10 +1474,10 @@ looks_like := proc(bytes: *[]u8) -> bool {
 };
 
 // Reads an MP3 or MP2 file; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     r := try open(a, bytes);
     defer r mut&.drop();
-    clip := try types.whole(Reader, a, r mut&);
+    clip := try types.whole(Reader, a, r mut&, bytes.len, limits);
     if clip.samples.len == 0 {
         clip mut&.drop(a);
         return .{ .corrupt = "the MPEG audio frames hold no samples"& };

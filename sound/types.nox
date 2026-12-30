@@ -9,7 +9,7 @@ export {
     after_id3,
     whole,
     freed,
-    MAX_SAMPLES,
+    Limits,
 }
 
 // The formats of `sound.decode`.
@@ -21,7 +21,7 @@ SoundError := union {
     truncated:,
     corrupt: *str,
     unsupported: *str,
-    too_large:,
+    too_large:,                 // more samples than `Limits` allow
     out_of_memory:,
 };
 
@@ -37,7 +37,19 @@ SoundError.describe := proc(self: Self) -> *str {
     }
 };
 
-MAX_SAMPLES: u64 = 1 << 30;
+// What a file may ask for: a small one can hold hours of silence. (For a long
+// sound, `sound.open` takes little memory however long it is.)
+//
+//     clip := try sound.decode(a, upload, .{ .max_samples = 10 * 60 * 48_000 * 2 });
+Limits := struct {
+    max_samples: u64 = 1 << 28,         // of 4 bytes each, every channel's counted: 46 minutes of stereo at 48 kHz
+};
+
+// Whether a sound may have that many samples. (Where a usize has 32 bits
+// never more than 2^28, so that no sum of their bytes is too large for one.)
+Limits.allow := proc(self: Self, samples: u64) -> bool {
+    return samples <= self.max_samples and samples <= u64.from(usize.max / 16) + 1;
+};
 
 // Sound in memory: `channels` samples a frame, interleaved (left, right,
 // left, ...), from -1 to 1, `rate` frames a second.
@@ -48,12 +60,11 @@ Sound := struct {
 };
 
 // A silent sound of this many frames; its samples are not set.
-Sound.new := proc(a: std.mem.Allocator, rate: u32, channels: u32, frames: u64) -> Result(SoundError, Self) {
-    n := frames * u64.from(channels);
-    if n > MAX_SAMPLES {
+Sound.new := proc(a: std.mem.Allocator, rate: u32, channels: u32, frames: u64, limits: Limits = .{ }) -> Result(SoundError, Self) {
+    if frames > 1 << 48 or !limits.allow(frames * u64.from(channels)) {
         return .too_large;
     }
-    samples := a.alloc(f32, usize.from(n)).ok orelse return .out_of_memory;
+    samples := a.alloc(f32, usize.from(frames) * usize.from(channels)).ok orelse return .out_of_memory;
     return Self{ .rate = rate, .channels = channels, .samples = samples };
 };
 
@@ -92,19 +103,23 @@ after_id3 := proc(bytes: *[]u8) -> *[]u8 {
 };
 
 // All that a format's reader `r` has left, as one sound: what its `decode`
-// gives.
-whole := proc(R: type, a: std.mem.Allocator, r: *mut R) -> Result(SoundError, Sound) {
+// gives. `len`: the bytes of the file.
+whole := proc(R: type, a: std.mem.Allocator, r: *mut R, len: usize, limits: Limits) -> Result(SoundError, Sound) {
     channels := usize.from(r*.channels);
     frames := r*.frames? orelse 0;
-    if frames > MAX_SAMPLES / u64.from(channels) { return .too_large }
+    if frames > 1 << 48 or !limits.allow(frames * u64.from(channels)) { return .too_large }
+    // Room for all of them at once, as far as the file is long enough for
+    // what it claims (few encoders put more than 64 samples in a byte); past
+    // that the list grows with what is read.
     out: std.List(f32) = .{ };
-    if frames > 0 { out mut&.reserve(a, usize.from(frames) * channels).ok orelse return .out_of_memory }
+    room := std.math.min(frames * u64.from(channels), u64.from(len) * 64);
+    if room > 0 { out mut&.reserve(a, usize.from(room)).ok orelse return .out_of_memory }
     problem: ?SoundError = null;
     while problem == null {
         switch r.next() {
             .ok => some: do {
                 if some.len == 0 { break }
-                if u64.from(out&.len() + some.len) > MAX_SAMPLES {
+                if !limits.allow(u64.from(out&.len() + some.len)) {
                     problem = .too_large;
                 } else {
                     switch out mut&.extend(a, some) {

@@ -181,7 +181,12 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> 
         }
         if disposal == 3 {
             if saved == null {
-                if Image.new(a, width, height, limits).ok => s: { saved = s }
+                if Image.new(a, width, height, limits).ok => s: {
+                    saved = s;
+                } else {
+                    failed = .out_of_memory;
+                    break;
+                }
             }
             if saved? => s: { std.mem.copy(s.pixels, canvas.pixels) }
         }

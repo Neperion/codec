@@ -30,14 +30,69 @@ file := proc(path: compl str) -> *[]u8 {
     return builtin.read_file(path)&;
 };
 
+// A PNG with every chunk's checksum made right again: what the damage did is
+// read, not refused.
+right_png := proc(a: std.mem.Allocator, input: *[]u8) -> Result(Error, *mut []u8) {
+    out := try a.dupe(input);
+    at: usize = 8;
+    while at + 12 <= out.len {
+        len := usize.from(u32.read(out[at..at + 4], .big));
+        if len > out.len - at - 12 { break }
+        crc: std.compress.Crc32 = .{ };
+        crc mut&.update(out[at + 4..at + 8 + len]);
+        crc&.value().write(out[at + 8 + len..at + 12 + len], .big);
+        at += 12 + len;
+    }
+    return out;
+};
+
+// Whole, and the same by rows.
 test_png := proc() -> Result(Error) {
-    return damaged("png"&, image.png.decode, [
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        limits := image.Limits{ .max_pixels = 1 << 22 };
+        if image.png.decode(a, input, limits).ok => read: {
+            r := read;
+            r mut&.drop(a);
+        }
+        bytes := try right_png(a, input);
+        defer a.free(bytes);
+        whole: ?image.Image = null;
+        if image.png.decode(a, bytes, limits).ok => read: { whole = read }
+        defer if whole? => read: {
+            r := read;
+            r mut&.drop(a);
+        };
+        d := image.png.open(a, bytes, limits).ok orelse return std.testing.expect(whole == null);
+        defer d mut&.drop();
+        width := usize.from(d.width);
+        out := try a.alloc(image.Rgba, width * 3);
+        defer a.free(out);
+        y: usize = 0;
+        failed := false;
+        while !failed {
+            switch d mut&.rows(out) {
+                .ok => n: do {
+                    if n == 0 { break }
+                    if whole? => pic: {
+                        try std.testing.expect(std.mem.bytes_of(out[..n * width]).eq(std.mem.bytes_of(pic.pixels[y * width..(y + n) * width])));
+                    }
+                    y += n;
+                }
+                .err do { failed = true }
+            }
+        }
+        try std.testing.expect(y <= usize.from(d.height));
+        return std.testing.expect(failed == (whole == null));
+    }, .{ .name = "png"&, .max_len = 16384, .seeds = [
         file("images/pal.png"),
         file("images/bw.png"),
         file("images/la.png"),
+        file("images/small.png"),
         file("images/alpha_interlaced.png"),
         file("images/alpha16.png"),
-    ]&);
+        file("images/photo16.png"),
+    ]& });
 };
 
 test_jpeg := proc() -> Result(Error) {

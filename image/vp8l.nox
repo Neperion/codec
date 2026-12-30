@@ -89,8 +89,8 @@ Code.drop := proc(this: *mut Self, a: Allocator) {
     if this*.single < 0 { a.free(this*.symbols) }
 };
 
-// From the lengths of each symbol; false when they make no complete code.
-Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> bool {
+// From the lengths of each symbol; an error when they make no complete code.
+Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> Result(Failure) {
     used: usize = 0;
     last: usize = 0;
     for l: in lengths, s: in 0.. {
@@ -99,10 +99,10 @@ Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> bool {
             last = s;
         }
     }
-    if used == 0 { return false }
+    if used == 0 { return BAD_CODE }
     if used == 1 {
         this*.single = i32.truncate(last);
-        return true;
+        return .ok;
     }
     for c: in this*.counts mut& { c* = 0 }
     for l: in lengths { this*.counts[usize.from(l*)] += 1 }
@@ -111,10 +111,10 @@ Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> bool {
     room: i32 = 1;
     for bits: in 1..16 {
         room = room * 2 - i32.from(this*.counts[bits]);
-        if room < 0 { return false }
+        if room < 0 { return BAD_CODE }
     }
-    if room != 0 { return false }
-    this*.symbols = a.alloc(u16, used).ok orelse return false;
+    if room != 0 { return BAD_CODE }
+    this*.symbols = a.alloc(u16, used).ok orelse return .out_of_memory;
     offsets: [16]u16 = [0].repeat(16);
     for bits: in 1..15 { offsets[bits + 1] = offsets[bits] + this*.counts[bits] }
     for l: in lengths, s: in 0.. {
@@ -144,7 +144,7 @@ Code.build := proc(this: *mut Self, a: Allocator, lengths: *[]u8) -> bool {
         }
         code <<= 1;
     }
-    return true;
+    return .ok;
 };
 
 Code.read := proc(this: *Self, bits: *mut Bits) -> u32 {
@@ -179,7 +179,7 @@ Group := struct { codes: [5]Code = undefined };
 CODE_LENGTH_ORDER: [19]u8 = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
 // Reads one code's lengths and builds it (alphabet `size`).
-read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -> bool {
+read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -> Result(Failure) {
     lengths: [2328]u8 = undefined;          // 256 + 24 + 2048 at most
     for l: in lengths mut&[0..std.math.max(size, 256)] { l* = 0 }
     if bits.read(1) == 1 {
@@ -196,13 +196,13 @@ read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -
     n := usize.from(bits.read(4)) + 4;
     for i: in 0..n { cl_lengths[usize.from(CODE_LENGTH_ORDER[i])] = u8.truncate(bits.read(3)) }
     cl := Code{ };
-    if !cl mut&.build(a, cl_lengths&) { return false }
+    try cl mut&.build(a, cl_lengths&);
     defer cl mut&.drop(a);
     most := size;
     if bits.read(1) == 1 {
         nbits := 2 + 2 * bits.read(3);
         most = usize.from(bits.read(nbits)) + 2;
-        if most > size { return false }
+        if most > size { return BAD_CODE }
     }
     symbol: usize = 0;
     previous: u8 = 8;
@@ -210,7 +210,7 @@ read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -
         if most == 0 { break }
         most -= 1;
         v := cl&.read(bits);
-        if bits*.over { return false }
+        if bits*.over { return BAD_CODE }
         if v < 16 {
             lengths[symbol] = u8.truncate(v);
             symbol += 1;
@@ -226,7 +226,7 @@ read_code := proc(a: Allocator, bits: *mut Bits, size: usize, code: *mut Code) -
             } else {
                 repeat = usize.from(bits.read(7)) + 11;
             }
-            if symbol + repeat > size { return false }
+            if symbol + repeat > size { return BAD_CODE }
             for _ in 0..repeat {
                 lengths[symbol] = value;
                 symbol += 1;
@@ -266,6 +266,7 @@ subsample := proc(size: u32, b: u32) -> u32 {
 };
 
 Failure := union { corrupt: *str, out_of_memory: };
+BAD_CODE := Failure{ .corrupt = "a WebP Huffman code that doesn't work"& };
 
 fail_of := proc(f: Failure) -> ImageError {
     switch f {
@@ -311,10 +312,10 @@ entropy_image := proc(a: Allocator, bits: *mut Bits, width: u32, height: u32, to
         sizes: [5]usize = [256 + LENGTH_CODES + cache_size, 256, 256, 256, 40];
         for k: in 0..5 {
             g*.codes[k] = .{ };
-            if !read_code(a, bits, sizes[k], g*.codes[k] mut&) {
+            if read_code(a, bits, sizes[k], g*.codes[k] mut&).err => e: {
                 // (the codes built so far in this group)
                 for c: in g*.codes mut&[0..k] { c.drop(a) }
-                return .{ .corrupt = "a WebP Huffman code that doesn't work"& };
+                return e;
             }
         }
         built += 1;

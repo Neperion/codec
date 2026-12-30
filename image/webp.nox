@@ -230,7 +230,11 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> 
             }
         }
         piece_chunk := coded? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame without its picture"& });
-        piece := switch_picture(a, frame_alpha, piece_chunk, limits)? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame that doesn't decode"& });
+        piece: Image = undefined;
+        switch picture(a, frame_alpha, piece_chunk, limits) {
+            .ok => decoded: do { piece = decoded }
+            .err => e: do { return frames_failed(a, list mut&, e) }
+        }
         defer piece mut&.drop(a);
         // as libwebp's WebPAnimDecoder: a key frame starts from a clear
         // canvas and isn't blended; otherwise the last frame's area is
@@ -283,13 +287,6 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> 
     }
     frames := list mut&.to_owned_slice(a).ok orelse return frames_failed(a, list mut&, .out_of_memory);
     return Animation{ .width = canvas_w, .height = canvas_h, .frames = frames, .loops = loops };
-};
-
-switch_picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk, limits: Limits) -> ?Image {
-    switch picture(a, alpha, coded, limits) {
-        .ok => image: do { return image }
-        .err do { return null }
-    }
 };
 
 one_frame := proc(a: Allocator, image: Image) -> Result(ImageError, Animation) {

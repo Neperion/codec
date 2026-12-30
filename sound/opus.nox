@@ -25,6 +25,7 @@ export {
 Allocator := std.mem.Allocator;
 Sound := types.Sound;
 SoundError := types.SoundError;
+Limits := types.Limits;
 Range := rangec.Range;
 math := std.math;
 
@@ -573,10 +574,10 @@ samples_in := proc(packet: *[]u8, streams: usize) -> usize {
 };
 
 // Reads a whole Ogg Opus file; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     r := try open(a, bytes);
     defer r mut&.drop();
-    return types.whole(Reader, a, r mut&);
+    return types.whole(Reader, a, r mut&, bytes.len, limits);
 };
 
 // An Ogg Opus file read a packet at a time.
