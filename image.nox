@@ -19,7 +19,6 @@ tga_codec := import("image/tga.nox");
 ico_codec := import("image/ico.nox");
 hdr_codec := import("image/hdr.nox");
 webp_codec := import("image/webp.nox");
-deflate_codec := import("image/deflate.nox");
 headers := import("image/info.nox");
 resizing := import("image/resize.nox");
 
@@ -44,7 +43,6 @@ export {
     ico,
     hdr,
     webp,
-    deflate,
     FloatImage,
 }
 
@@ -62,7 +60,6 @@ tga := tga_codec;
 ico := ico_codec;
 hdr := hdr_codec;
 webp := webp_codec;
-deflate := deflate_codec;
 FloatImage := hdr_codec.FloatImage;
 Info := headers.Info;
 resize := resizing.resize;

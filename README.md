@@ -84,6 +84,20 @@ progressive JPEG, whose rows aren't one after the other in the file. A JPEG's
 rows come as the file has them: `d.orientation` is how its EXIF says to turn
 them (`image.decode` and `image.thumbnail` do).
 
+A PNG is written the same way, so a picture of any size goes from one file to
+another in a few rows' memory:
+
+```nox
+e := try image.png.begin(a, out mut&, d.width, d.height, .rgb);     // `out` is an io.Writer; or .rgba, .grey, .grey_alpha
+defer e mut&.drop();
+while true {
+    n := try d mut&.rows(rows);
+    if n == 0 { break }
+    try e mut&.rows(rows[..n * usize.from(d.width)]);
+}
+try e mut&.finish();
+```
+
 Pictures can be read and written on any number of threads at once, each
 call with an allocator its thread may use.
 
@@ -106,14 +120,14 @@ call with an allocator its thread may use.
   while it is read, unless it is progressive (up to 8 bytes a pixel more).
 - PNG is read by rows inside too: a 12-megapixel photo in about 0.16 s (-O
   fast; libpng takes 0.27), in the memory of the picture and 0.2 MB more.
-- PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
-  and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
-  the fixed codes or with its own, whichever is smallest), in the smallest
-  colour layout the pixels allow (a palette for 256 colours or fewer,
-  grey, no opacity channel when all are opaque), each row with the filter
-  libpng's heuristic picks. Within 1 to 4 % of zlib's sizes; a 1080p
-  picture in about 1.4 s at `.default`, 0.3 s at `.fast` (-O fast).
-  `image.deflate.zlib`/`deflate` are there for other uses.
+- PNG is written with Nox's own compressor (`std.compress`), in the
+  smallest colour layout the pixels allow (a palette for 256 colours or
+  fewer, grey, no opacity channel when all are opaque), each row with the
+  filter libpng's heuristic picks. A 12-megapixel photo takes about 1.0 s
+  at `.default` and 0.5 s at `.fast` (-O fast; Pillow with libpng and
+  zlib's level 6 takes 3.9 s for a file that is 9 % larger). `png.begin`
+  writes a few rows at a time to an `io.Writer`, in the memory of two rows
+  and 0.6 MB, however large the picture is.
 - WebP: lossless (every transform, colour cache, codes per tile) and lossy
   (VP8 key frames: both loop filters, segments, all partitions; chroma
   upsampled as libwebp's "fancy" upsampler), opacity beside lossy
@@ -239,7 +253,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and

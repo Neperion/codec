@@ -271,7 +271,7 @@ grey_png := proc(a: Allocator, width: u32, height: u32, raw: usize, interlaced: 
     zeros := try a.alloc(u8, raw);
     defer a.free(zeros);
     std.mem.set(zeros, 0);
-    data := image.deflate.zlib(a, zeros, .default)? orelse return .{ .err = .{ .alloc = .out_of_memory } };
+    data := try std.compress.zlib.compress(a, zeros);
     defer a.free(data);
     try chunk(out mut&, a, "IDAT"&, data);
     try chunk(out mut&, a, "IEND"&, ""&);
@@ -293,7 +293,9 @@ test_png_bombs := proc() -> Result(Error) {
         try refused("a hollow picture"&, image.decode, hollow, .{ }, TRUNCATED&, 200_000);
         huge := try grey_png(a, 0x7fffffff, 1000, 100, interlaced);
         defer a.free(huge);
-        try refused("a huge picture"&, image.decode, huge, .{ .max_pixels = u64.max }, TRUNCATED&, 200_000);
+        // (where memory ends at 4 GB, no such picture fits)
+        why := TRUNCATED& if usize.bits == 64 else TOO_LARGE&;
+        try refused("a huge picture"&, image.decode, huge, .{ .max_pixels = u64.max }, why, 200_000);
     }
     return .ok;
 };
@@ -408,5 +410,95 @@ test_vorbis_bomb := proc() -> Result(Error) {
             }
         }
     }
+    return .ok;
+};
+
+// ------------------------------------------------------------ writing by rows
+
+// The pixels of a made-up photo's row.
+fill_row := proc(row: *mut []image.Rgba, y: usize) {
+    for p: in row, x: in 0.. {
+        v := u8.truncate(x * y >> 6 ^ (x * 7 + y * 13) >> 3);
+        p* = .{ .r = v, .g = u8.truncate(x + y >> 2), .b = v / 2, .a = u8.truncate(255 - x % 3) };
+    }
+};
+
+// However many rows come at a time, the file is the same, and it holds the
+// pixels; each kind keeps what it says.
+test_png_by_rows := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    WIDTH: usize = 61;
+    HEIGHT: usize = 40;
+    pixels: [WIDTH * HEIGHT]image.Rgba = undefined;
+    for y: in 0..HEIGHT { fill_row(pixels mut&[y * WIDTH..(y + 1) * WIDTH], y) }
+    kinds: [4]image.png.Kind = [.grey, .grey_alpha, .rgb, .rgba];
+    for kind: in kinds, k: in 0.. {
+        first := std.io.Allocating.new(a);
+        defer first mut&.drop();
+        for step: usize in [1, 7, HEIGHT] {
+            out := std.io.Allocating.new(a);
+            defer out mut&.drop();
+            e := image.png.begin(a, out.writer mut&, u32.from(WIDTH), u32.from(HEIGHT), kind).ok orelse return .{ .test = .failed };
+            defer e mut&.drop();
+            y: usize = 0;
+            while y < HEIGHT {
+                n := std.math.min(step, HEIGHT - y);
+                try e mut&.rows(pixels&[y * WIDTH..(y + n) * WIDTH]);
+                y += n;
+            }
+            try e mut&.finish();
+            if step == 1 {
+                try first.writer mut&.write_all(out&.written());
+            }
+            try std.testing.expect_equal_slices(first&.written(), out&.written());
+        }
+        back := image.png.decode(a, first&.written()).ok orelse return .{ .test = .failed };
+        defer back mut&.drop(a);
+        for p: in pixels, q: in back.pixels {
+            want := p;
+            if k < 2 {
+                want.g = p.r;
+                want.b = p.r;
+            }
+            if k % 2 == 0 { want.a = 255 }
+            try expect(want == q*);
+        }
+    }
+    return .ok;
+};
+
+// Writing takes the same memory for a picture of any height, and gives it
+// all back when some of it, or room for the file, is missing.
+test_png_writer_memory := proc() -> Result(Error) {
+    row: [1000]image.Rgba = undefined;
+    fill_row(row mut&[..], 5);
+    for height: u32 in [1, 2000] {
+        meter: Meter = .{ };
+        out := std.io.Writer.discarding();
+        e := image.png.begin(meter mut&.allocator(), out mut&, 1000, height, .rgb).ok orelse return .{ .test = .failed };
+        for _ in 0..height { try e mut&.rows(row&[..]) }
+        try e mut&.finish();
+        e mut&.drop();
+        try expect(meter.now == 0 and meter.peak < 650_000);
+    }
+    pic := image.Image{ .width = 100, .height = 10, .pixels = row mut&[..] };
+    n: usize = 0;
+    while true {
+        few := std.heap.FailingAllocator.new(std.testing.allocator, n);
+        made := image.png.encode(few mut&.allocator(), pic&);
+        if made.ok => file: {
+            std.testing.allocator.free(file);
+            break;
+        }
+        try expect(made.err == .out_of_memory);
+        n += 1;
+    }
+    try expect(n > 3);
+    room: [200]u8 = undefined;
+    small := std.io.Writer.fixed(room mut&[..]);
+    e := image.png.begin(std.testing.allocator, small mut&, 100, 10, .rgba).ok orelse return .{ .test = .failed };
+    defer e mut&.drop();
+    try e mut&.rows(row&[..]);
+    try expect(e mut&.finish() == .err);
     return .ok;
 };
