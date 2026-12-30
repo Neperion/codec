@@ -11,6 +11,7 @@ types := import("types.nox");
 export {
     decode,
     decode_whole,
+    decode_at,
     open,
     Decoder,
     Size,
@@ -325,17 +326,24 @@ big16 := proc(b: *[]u8, at: usize) -> usize {
 // too soon, once its picture has begun, gives what came: the rest is grey
 // (or, progressive, coarser), as libjpeg does.
 decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
-    return read(a, bytes, false, limits);
+    return read(a, bytes, .whole, false, limits);
 };
 
 // `decode`, but `.truncated` for a file that is cut short, wherever that is
 // (for a camera's pictures: the next one is better than half of this one).
 decode_whole := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
-    return read(a, bytes, true, limits);
+    return read(a, bytes, .whole, true, limits);
 };
 
-read := proc(a: Allocator, bytes: *[]u8, whole: bool, limits: Limits) -> Result(ImageError, Image) {
-    d := try open(a, bytes, .whole, limits);
+// `decode` at a half, a quarter or an eighth of the picture's size, for a
+// fraction of the time and memory. Each pixel is the average of those it
+// stands for.
+decode_at := proc(a: Allocator, bytes: *[]u8, size: Size, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    return read(a, bytes, size, false, limits);
+};
+
+read := proc(a: Allocator, bytes: *[]u8, size: Size, whole: bool, limits: Limits) -> Result(ImageError, Image) {
+    d := try open(a, bytes, size, limits);
     defer d mut&.drop();
     image := try Image.new(a, d&.out_width(), d&.out_height(), limits);
     if (d mut&.read_all(image.pixels, whole)).err => e: {

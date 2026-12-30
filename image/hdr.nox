@@ -161,7 +161,7 @@ read_rgbe := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
                 if bytes[at]* == 1 and bytes[at + 1]* == 1 and bytes[at + 2]* == 1 and x > 0 {
                     count := usize.from(bytes[at + 3]*) << usize.from(shift);
                     at += 4;
-                    if x + count > w { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
+                    if count > w - x or shift > 16 { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
                     for k: in x..x + count {
                         for c: in 0..4 { row[k * 4 + c]* = row[(x - 1) * 4 + c]* }
                     }
@@ -243,6 +243,7 @@ encode_float := proc(a: Allocator, image: *FloatImage) -> Result(ImageError, *mu
         return .{ .unsupported = "HDR pictures this library writes are 1 to 32767 pixels wide"& };
     }
     out := std.List(u8){ };
+    @failed defer out mut&.drop(a);
     ok := true;
     header := f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n".allocate(a).ok orelse return .out_of_memory;
     defer a.free(header);
@@ -301,9 +302,6 @@ encode_float := proc(a: Allocator, image: *FloatImage) -> Result(ImageError, *mu
             }
         }
     }
-    if !ok {
-        out mut&.drop(a);
-        return .out_of_memory;
-    }
+    if !ok { return .out_of_memory }
     return out mut&.to_owned_slice(a).ok orelse .out_of_memory;
 };

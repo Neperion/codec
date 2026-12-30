@@ -123,7 +123,11 @@ test_writing_runs_out := proc() -> Result(Error) {
     pic := image.decode(a, file("images/small.png")).ok orelse return .{ .test = .failed };
     defer pic mut&.drop(a);
     n: usize = 0;
-    for format: usize in 0..6 {
+    clip := sound.decode(a, file("sounds/stereo8.wav")).ok orelse return .{ .test = .failed };
+    defer clip mut&.drop(a);
+    sky := image.hdr.decode_float(a, file("images/flat.hdr")).ok orelse return .{ .test = .failed };
+    defer sky mut&.drop(a);
+    for format: usize in 0..8 {
         n = 0;
         while true {
             few := std.heap.FailingAllocator.new(a, n);
@@ -135,7 +139,14 @@ test_writing_runs_out := proc() -> Result(Error) {
                 2 do { made = image.qoi.encode(f, pic&) }
                 3 do { made = image.bmp.encode(f, pic&) }
                 4 do { made = image.tga.encode(f, pic&) }
-                else { made = image.ico.encode_cursor(f, pic&, 1, 2) }
+                5 do { made = image.ico.encode_cursor(f, pic&, 1, 2) }
+                6 do { made = image.hdr.encode_float(f, sky&) }
+                else {
+                    switch sound.wav.encode(f, clip&, .pcm16) {
+                        .ok => bytes: do { made = bytes }
+                        .err => e: do { try expect(e == .out_of_memory) }
+                    }
+                }
             }
             switch made {
                 .ok => bytes: do {

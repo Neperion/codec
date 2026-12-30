@@ -34,6 +34,7 @@ export {
     info,
     Info,
     resize,
+    thumbnail,
     qoi,
     bmp,
     png,
@@ -124,4 +125,36 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Res
 info := proc(bytes: *[]u8) -> Result(ImageError, Info) {
     format := format_of(bytes)? orelse return .unknown_format;
     return headers.read(format, bytes);
+};
+
+// The picture made small: at most `side` pixels wide and high, in its own
+// shape, upright. One that is as small already stays as it is.
+//
+// A large JPEG is read at a fraction of its size, so a photo's thumbnail
+// takes a third of the time of the whole photo, and little memory.
+thumbnail := proc(a: std.mem.Allocator, bytes: *[]u8, side: u32, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    about := try info(bytes);
+    longest := std.math.max(about.width, about.height);
+    if side == 0 { return .{ .unsupported = "a picture of no pixels"& } }
+    if longest <= side { return decode(a, bytes, limits) }
+    larger: Image = undefined;
+    if about.format == .jpeg {
+        // (the least that still has a pixel for each of the thumbnail's)
+        size: jpeg.Size = .whole;
+        if longest / 8 >= side {
+            size = .eighth;
+        } else if longest / 4 >= side {
+            size = .quarter;
+        } else if longest / 2 >= side {
+            size = .half;
+        }
+        larger = try jpeg.decode_at(a, bytes, size, limits);
+    } else {
+        larger = try decode(a, bytes, limits);
+    }
+    defer larger mut&.drop(a);
+    part := proc(n: u32, side: u32, longest: u32) -> u32 {
+        return std.math.max(u32.truncate((u64.from(n) * u64.from(side) + u64.from(longest) / 2) / u64.from(longest)), 1);
+    };
+    return resize(a, larger&, part(about.width, side, longest), part(about.height, side, longest), limits);
 };
