@@ -34,6 +34,13 @@ jobs:
           nox run tests/image_test.nox
           nox run tests/sound_test.nox
           nox test tests/decoders_fuzz.nox
+          nox run -O safe tests/sizes_test.nox
+      - name: Damaged sizes where a usize has 32 bits
+        working-directory: codec
+        run: |
+          curl -sSf https://wasmtime.dev/install.sh | bash
+          export PATH="$HOME/.wasmtime/bin:$PATH"
+          nox run --target wasm32-wasi -O safe tests/sizes_test.nox
       - name: Tests, optimized
         working-directory: codec
         run: |

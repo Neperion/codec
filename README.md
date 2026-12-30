@@ -170,7 +170,8 @@ learning concealment of libopus 1.5's optional DRED/LPCNet.
 A file that isn't what it says gives an error (`.truncated`, `.corrupt`,
 `.unsupported`, ...: `e.describe()` says it in words) or what could be read
 of it. It never ends the program or reads past its bytes: every decoder is
-fuzzed (`tests/decoders_fuzz.nox`). A small file can still ask for a large
+fuzzed (`tests/decoders_fuzz.nox`), and given huge sizes where a `usize`
+has 32 bits, as in a page (`tests/sizes_test.nox`). A small file can still ask for a large
 picture, up to 268 million pixels; `image.info` gives the size first.
 
 ## Layout
@@ -199,6 +200,8 @@ picture, up to 268 million pixels; `image.info` gives the size first.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
   codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/sizes_test.nox`: files whose sizes are made huge numbers in turn,
+  natively and as `wasm32-wasi` (with wasmtime).
 
 From the repository's root:
 
@@ -206,6 +209,7 @@ From the repository's root:
 nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
+nox run -O safe tests/sizes_test.nox
 ```
 
 ## Licence

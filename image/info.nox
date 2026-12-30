@@ -14,6 +14,7 @@ export {
 ImageError := types.ImageError;
 Format := types.Format;
 
+// What `info` says about a file.
 Info := struct {
     format: Format,
     width: u32,             // as `decode` gives the picture: upright
