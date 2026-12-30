@@ -112,6 +112,17 @@ if shutil.which("jpegtran"):
         with open(path, "wb") as out:
             subprocess.run(["jpegtran", *args, os.path.join(here, "photo_420.jpg")], stdout=out, check=True)
         open(path + ".rgba", "wb").write(Image.open(path).convert("RGBA").tobytes())
+# pictures read at a half, a quarter and an eighth of their size, by libjpeg
+# (a 4:2:2 one's eighth is left out: libjpeg takes its colours from one
+# sample of two there, codec their average)
+for name in ("photo_420", "photo_422", "photo_444_progressive", "gray", "cmyk"):
+    path = os.path.join(here, name + ".jpg")
+    for by in (2, 4, 8):
+        if name == "photo_422" and by == 8:
+            continue
+        small = Image.open(path)
+        small.draft(small.mode, (small.width // by, small.height // by))
+        open("%s.%d.rgba" % (path, by), "wb").write(small.convert("RGBA").tobytes())
 if shutil.which("djpeg"):
     # files cut short, as djpeg (libjpeg-turbo's) shows them: without the
     # end marker, in the middle, between restart markers, and in a

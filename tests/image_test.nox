@@ -561,6 +561,68 @@ resize_checks := proc(a: std.mem.Allocator) -> bool {
     return ok;
 };
 
+// A JPEG read a few rows at a time: the same pixels as in one go (before
+// it is turned upright).
+rows_check := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    whole := image.jpeg.decode(a, bytes).ok orelse return false;
+    defer whole mut&.drop(a);
+    d := image.jpeg.open(a, bytes, .whole).ok orelse return false;
+    defer d mut&.drop();
+    width := usize.from(d&.out_width());
+    height := usize.from(d&.out_height());
+    if d&.out_width() != whole.width or d&.out_height() != whole.height { return false }
+    some := a.alloc(image.Rgba, width * 7).ok orelse return false;
+    defer a.free(some);
+    y: usize = 0;
+    same := true;
+    size: usize = 1;
+    while true {
+        n := d mut&.rows(some[0..size * width]).ok orelse return false;
+        if n == 0 { break }
+        if y + n > height { return false }
+        same = same and std.mem.bytes_of(some[0..n * width]).eq(std.mem.bytes_of(whole.pixels[y * width..(y + n) * width]));
+        y += n;
+        size = size % 7 + 1;
+    }
+    same = same and y == height;
+    println(f"{name} by rows: {"ok"& if same else "DIFFERS"&}");
+    return same;
+};
+
+// A JPEG read at a half, a quarter and an eighth of its size, a few rows at
+// a time, against libjpeg's.
+smaller_check := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    for size: image.jpeg.Size in [.half, .quarter, .eighth], k: usize in 1.. {
+        path: [128]u8 = undefined;
+        part := usize.from(1) << k;
+        if name.contains("422"&) and part == 8 { continue }       // (libjpeg has no reference there: see make_images.py)
+        expect := std.fs.read_file(std.Stream.blocking(), a, f"{name}.{part}.rgba".write_to(path mut&).ok orelse return false).ok orelse return missing(name);
+        defer a.free(expect);
+        d := image.jpeg.open(a, bytes, size).ok orelse return false;
+        defer d mut&.drop();
+        width := usize.from(d&.out_width());
+        height := usize.from(d&.out_height());
+        if width * height * 4 != expect.len { return false }
+        out := a.alloc(image.Rgba, width * height).ok orelse return false;
+        defer a.free(out);
+        y: usize = 0;
+        while y < height {
+            n := d mut&.rows(out[y * width..std.math.min(y + 3, height) * width]).ok orelse return false;
+            if n == 0 { return false }
+            y += n;
+        }
+        off: i32 = 0;
+        for p: in std.mem.bytes_of(out), q: in expect { off = std.math.max(off, std.math.abs(i32.from(p*) - i32.from(q*))) }
+        println(f"{name} at 1/{part}: at most {off} levels off {"ok"& if off <= 3 else "TOO FAR"&}");
+        if off > 3 { return false }
+    }
+    return true;
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
@@ -591,6 +653,19 @@ main := proc() -> i32 {
         file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
         expect := f"tests/images/{name}.jpg.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check_near(a, file, expect) { failed += 1 }
+    }
+    for name: in ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "restarts"&, "cut"&, "cut_progressive"&] {
+        file_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
+        if !rows_check(a, file) { failed += 1 }
+    }
+    for name: in ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "gray"&, "cmyk"&] {
+        file_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
+        if !smaller_check(a, file) {
+            println(f"{name}: wrong when smaller");
+            failed += 1;
+        }
     }
     if !check(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&) { failed += 1 }
     if !check_frames(a, "tests/images/still.gif"&, "tests/images/still.gif.rgba"&, 1, 1) { failed += 1 }
