@@ -38,8 +38,11 @@ jobs:
       - name: Damaged sizes where a usize has 32 bits
         working-directory: codec
         run: |
-          curl -sSf https://wasmtime.dev/install.sh | bash
-          export PATH="$HOME/.wasmtime/bin:$PATH"
+          v=v52.0.1
+          curl -sSfL --retry 3 -o /tmp/wasmtime.tar.xz "https://github.com/bytecodealliance/wasmtime/releases/download/$v/wasmtime-$v-x86_64-linux.tar.xz"
+          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum -c
+          mkdir -p /tmp/wasmtime && tar xJf /tmp/wasmtime.tar.xz -C /tmp/wasmtime --strip-components=1
+          export PATH="/tmp/wasmtime:$PATH"
           nox run --target wasm32-wasi -O safe tests/sizes_test.nox
       - name: Tests, optimized
         working-directory: codec

@@ -58,6 +58,62 @@ shorts := proc(a: std.mem.Allocator, name: *str) -> *[]f32 {
     return out;
 };
 
+// `name` read with `sound.open`: in pieces of several sizes, then after
+// going to places all over it, the same samples as `decode` gives.
+pieces := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := read(a, name);
+    clip := sound.decode(a, bytes).ok orelse return false;
+    song := sound.open(a, bytes).ok orelse return false;
+    defer song mut&.drop();
+    channels := usize.from(clip.channels);
+    all := clip.samples.len / channels;
+    same := song.rate == clip.rate and song.channels == clip.channels;
+    if song.frames? => n: { same = same and n == u64.from(all) }
+    out := a.alloc(f32, 5000 * channels).ok orelse return false;
+    at: usize = 0;
+    size: usize = 1;
+    while true {
+        n := song mut&.read(out[0..size * channels]).ok orelse return false;
+        same = same and at + n <= all and out[0..n * channels].eq(clip.samples[at * channels..(at + n) * channels]);
+        at += n;
+        same = same and song.at == u64.from(at);
+        if n < size { break }
+        size = size * 7 % 4999 + 1;
+    }
+    same = same and at == all;
+    source := std.random.Xoshiro256.new(7);
+    r := source mut&.random();
+    for turn: usize in 0..60 {
+        // (the start, the last frame, the end and past it too)
+        to := [0, all - 1, all, all + 9]&[turn]* if turn < 4 else r.below(usize, all);
+        (song mut&.seek(u64.from(to))).ok orelse return false;
+        n := song mut&.read(out[0..700 * channels]).ok orelse return false;
+        want := std.math.min(700, all - std.math.min(to, all));
+        if n != want {
+            println(f"{name}: {n} frames of {want} from {to}");
+            return false;
+        }
+        same = same and out[0..n * channels].eq(clip.samples[std.math.min(to, all) * channels..(std.math.min(to, all) + n) * channels]);
+    }
+    println(f"{name} in pieces: {"ok"& if same else "DIFFERS"&}");
+    return same;
+};
+
+// A damaged page near the end of an Ogg file: `read` gives all that comes
+// before it, then the error.
+before_damage := proc(a: std.mem.Allocator) -> bool {
+    bytes := read(a, "tests/sounds/vorbis_q4.ogg"&);
+    clip := sound.decode(a, bytes).ok orelse return false;
+    bytes[bytes.len - 40]* ^= 1;
+    song := sound.open(a, bytes).ok orelse return false;
+    defer song mut&.drop();
+    out := a.alloc(f32, clip.samples.len).ok orelse return false;
+    n := song mut&.read(out).ok orelse return false;
+    ok := n > 0 and n * 2 < clip.samples.len and out[0..n * 2].eq(clip.samples[0..n * 2]) and song mut&.read(out) == .err and sound.decode(a, bytes) == .err;
+    println(f"sound before a damaged page: {"ok"& if ok else "WRONG"&}");
+    return ok;
+};
+
 main := proc() -> i32 {
     a := std.heap.allocator;
     s16 := floats(a, "tests/sounds/stereo16.f32"&);
@@ -158,6 +214,18 @@ main := proc() -> i32 {
         println(f"wav round trip {e}: {"ok"& if same else "DIFFERS"&}");
         if !same { failed += 1 }
     }
+    // read in pieces
+    for name: in ["stereo16.wav"&, "stereo8.wav"&, "mono24.flac"&, "stereo16_max.flac"&, "stereo32_mid.flac"&,
+            "vorbis_q4.ogg"&, "vorbis_mono_q0.ogg"&, "vorbis_six.ogg"&, "vorbis_ffmpeg.ogg"&,
+            "mp3_joint128.mp3"&, "mp3_mono22_vbr.mp3"&, "mp3_mono32_notag.mp3"&, "mp2_48.mp2"&,
+            "opus_celt_st.opus"&, "opus_celt_60ms.opus"&, "opus_silk_nb.opus"&, "opus_hybrid_st.opus"&, "opus_switch.opus"&, "opus_surround51.opus"&, "opus_gain.opus"&] {
+        file := f"tests/sounds/{name*}".allocate(a).ok orelse return 1;
+        if !pieces(a, file) {
+            println(f"{name*}: not the same in pieces");
+            failed += 1;
+        }
+    }
+    if !before_damage(a) { failed += 1 }
     println(f"{failed} failed");
     return failed;
 };

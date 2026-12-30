@@ -156,8 +156,43 @@ test_flac := proc() -> Result(Error) {
     ]&);
 };
 
+// An Ogg file with every page's CRC made right again: what the damage did is
+// read, not refused.
+with_crcs := proc(a: std.mem.Allocator, input: *[]u8) -> Result(Error, *mut []u8) {
+    out := try a.alloc(u8, input.len);
+    std.mem.copy(out, input);
+    at: usize = 0;
+    while at + 27 <= out.len and out[at..at + 4].eq("OggS"&) {
+        size := 27 + usize.from(out[at + 26]*);
+        if at + size > out.len { break }
+        for l: in out[at + 27..at + size] { size += usize.from(l*) }
+        if at + size > out.len { break }
+        std.mem.set(out[at + 22..at + 26], 0);
+        crc: u32 = 0;
+        for b: in out[at..at + size] {
+            crc ^= u32.from(b*) << 24;
+            for _ in 0..8 { crc = crc << 1 ^ (0x04c1_1db7 if crc >> 31 != 0 else 0) }
+        }
+        for k: in 0..4 { out[at + 22 + k]* = u8.truncate(crc >> (8 * u32.truncate(k))) }
+        at += size;
+    }
+    return out;
+};
+
+vorbis_right := proc(a: std.mem.Allocator, input: *[]u8) -> Result(sound.SoundError, sound.Sound) {
+    file := with_crcs(a, input).ok orelse return .out_of_memory;
+    defer a.free(file);
+    return sound.vorbis.decode(a, file);
+};
+
+opus_right := proc(a: std.mem.Allocator, input: *[]u8) -> Result(sound.SoundError, sound.Sound) {
+    file := with_crcs(a, input).ok orelse return .out_of_memory;
+    defer a.free(file);
+    return sound.opus.decode(a, file);
+};
+
 test_vorbis := proc() -> Result(Error) {
-    return damaged("vorbis"&, sound.vorbis.decode, [
+    return damaged("vorbis"&, vorbis_right, [
         file("sounds/vorbis_mono_q0.ogg"),
         file("sounds/vorbis_six.ogg"),
     ]&);
@@ -174,7 +209,7 @@ test_mp3 := proc() -> Result(Error) {
 };
 
 test_opus := proc() -> Result(Error) {
-    return damaged("opus"&, sound.opus.decode, [
+    return damaged("opus"&, opus_right, [
         file("sounds/opus_silk_nb.opus"),
         file("sounds/opus_silk_mb_40ms.opus"),
         file("sounds/opus_hybrid_st.opus"),
@@ -183,4 +218,101 @@ test_opus := proc() -> Result(Error) {
         file("sounds/opus_switch.opus"),
         file("sounds/opus_surround51.opus"),
     ]&);
+};
+
+// Ogg files whose pages say they are at the end of time.
+test_late_pages := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for from: in [file("sounds/vorbis_mono_q0.ogg"), file("sounds/opus_silk_nb.opus")] {
+        bytes := try a.alloc(u8, from.len);
+        defer a.free(bytes);
+        std.mem.copy(bytes, from);
+        at: usize = 0;
+        while at + 27 <= bytes.len {
+            std.mem.set(bytes[at + 6..at + 13], 0xff);
+            bytes[at + 13]* = 0x7f;
+            size := 27 + usize.from(bytes[at + 26]*);
+            for l: in bytes[at + 27..at + size] { size += usize.from(l*) }
+            at += size;
+        }
+        late := try with_crcs(a, bytes);
+        defer a.free(late);
+        song := sound.open(a, late).ok orelse return .{ .test = .failed };
+        defer song mut&.drop();
+        out: [512]f32 = undefined;
+        for to: u64 in [0, 1000, 1 << 62, 0xffff_ffff_ffff_ffff] {
+            _ = song mut&.seek(to).ok;
+            _ = song mut&.read(out mut&[0..]).ok;
+        }
+    }
+    return .ok;
+};
+
+// Every kind of sound read in pieces, with jumps that the file's own bytes
+// choose.
+test_sound_pieces := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        bytes := try with_crcs(std.testing.allocator, input);
+        defer std.testing.allocator.free(bytes);
+        song := sound.open(std.testing.allocator, bytes).ok orelse return .ok;
+        defer song mut&.drop();
+        out: [1500]f32 = undefined;
+        for k: usize in 0..24 {
+            byte := input[(k * 97 + 5) % input.len]*;
+            size := std.math.max(usize.from(byte) * 6, usize.from(song.channels));
+            if k % 3 == 2 {
+                all := song.frames? orelse 30000;
+                _ = song mut&.seek(all / 256 * u64.from(byte) + u64.from(byte)).ok;
+            }
+            n := song mut&.read(out mut&[0..std.math.min(size, out.len)]).ok orelse 0;
+            try std.testing.expect(n * usize.from(song.channels) <= out.len);
+        }
+        _ = song mut&.seek(0xffff_ffff_ffff_ffff).ok;
+        try std.testing.expect(song mut&.read(out mut&[0..]).ok orelse 0 == 0);
+        return .ok;
+    }, .{ .name = "sound_pieces"&, .max_len = 16384, .seeds = [
+        file("sounds/stereo8.wav"),
+        file("sounds/mono24.flac"),
+        file("sounds/stereo32_mid.flac"),
+        file("sounds/vorbis_mono_q0.ogg"),
+        file("sounds/vorbis_six.ogg"),
+        file("sounds/mp3_joint128.mp3"),
+        file("sounds/mp2_24.mp2"),
+        file("sounds/opus_silk_nb.opus"),
+        file("sounds/opus_celt_mono_2_5ms.opus"),
+        file("sounds/opus_switch.opus"),
+        file("sounds/opus_surround51.opus"),
+    ]& });
+};
+
+// A JPEG by rows, at a size its last byte chooses.
+test_jpeg_rows := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        if input.len == 0 { return .ok }
+        sizes: [4]image.jpeg.Size = [.whole, .half, .quarter, .eighth];
+        d := image.jpeg.open(a, input, sizes[usize.from(input[input.len - 1]* % 4)]).ok orelse return .ok;
+        defer d mut&.drop();
+        width := usize.from(d&.out_width());
+        if width > 4096 or d&.out_height() > 4096 { return .ok }
+        out := try a.alloc(image.Rgba, width * 3);
+        defer a.free(out);
+        y: usize = 0;
+        while true {
+            n := d mut&.rows(out).ok orelse break;
+            if n == 0 { break }
+            y += n;
+        }
+        try std.testing.expect(y <= usize.from(d&.out_height()));
+        return .ok;
+    }, .{ .name = "jpeg_rows"&, .max_len = 16384, .seeds = [
+        file("images/gray.jpg"),
+        file("images/photo_420.jpg"),
+        file("images/photo_422.jpg"),
+        file("images/photo_444_progressive.jpg"),
+        file("images/restarts.jpg"),
+        file("images/restarts_progressive.jpg"),
+        file("images/cmyk.jpg"),
+        file("images/cut_end.jpg"),
+    ]& });
 };

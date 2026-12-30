@@ -17,6 +17,8 @@ silk := import("silk.nox");
 
 export {
     decode,
+    open,
+    Reader,
     looks_like,
 }
 
@@ -212,11 +214,17 @@ StreamDecoder.new := proc(a: Allocator, channels: usize) -> ?*mut Self {
     d := a.create(Self).ok orelse return null;
     c := a.create(celt.Decoder).ok orelse return null;
     k := a.create(silk.Decoder).ok orelse return null;
-    d* = Self{ .channels = channels, .celt = c, .silk = k, .stream_channels = i32.from(channels) };
-    c.init(i32.from(channels));
-    c.reset();
-    k.init(channels);
+    d* = Self{ .channels = channels, .celt = c, .silk = k };
+    d.reset();
     return d;
+};
+
+// As new, but for the gain.
+StreamDecoder.reset := proc(this: *mut Self) {
+    this* = Self{ .channels = this*.channels, .celt = this*.celt, .silk = this*.silk, .decode_gain = this*.decode_gain, .stream_channels = i32.from(this*.channels) };
+    this*.celt.init(i32.from(this*.channels));
+    this*.celt.reset();
+    this*.silk.init(this*.channels);
 };
 
 smooth_fade := proc(in1: *[]f32, in2: *[]f32, out: *mut []f32, overlap: usize, channels: usize) {
@@ -562,17 +570,50 @@ Streams.decode := proc(this: *mut Self, packet: *[]u8, pcm: *mut []f32) -> i32 {
     return i32.from(frame_size);
 };
 
-// The whole stream.
+// The samples a channel that a packet holds, 0 for a malformed one.
+samples_in := proc(packet: *[]u8, streams: usize) -> usize {
+    frames := Frames{ };
+    if packet.len == 0 or !parse_packet(packet, streams > 1, frames mut&) { return 0 }
+    return frames.count * toc_samples(frames.toc);
+};
+
+// Reads a whole Ogg Opus file; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    r := try open(a, bytes);
+    defer r mut&.drop();
+    return types.whole(Reader, a, r mut&);
+};
+
+// An Ogg Opus file read a packet at a time.
+Reader := struct {
+    rate: u32,
+    channels: u32,
+    frames: ?u64,                   // how many there are, if the file says
+    at: u64 = 0,                    // the place of the last block `next` gave
+    after: u64 = 0,                 // how many frames came before the next packet's, those to skip too
+    skip: u64,                      // frames before the sound
+    base: u64,                      // the file's own number of the first frame (0, but in a part of a recording)
+    packets: ogg.Reader,
+    start: ogg.Reader,              // the same, before the first audio packet
+    streams: Streams,
+    pcm: *mut []f32,                // a packet's frames
+    arena: std.heap.ArenaAllocator,
+};
+
+// Opens the file `bytes`, which must stay as long as the reader does; all
+// the memory reading it takes is allocated here.
+open := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
     arena := std.heap.ArenaAllocator.new(a);
-    defer arena mut&.drop();
-    s := arena mut&.allocator();
-    stream := try ogg.packets(s, bytes);
-    if stream.packets.len < 2 {
-        return .truncated;
-    }
-    head := try read_head(stream.packets[0]*);
-    ch := head.channels;
+    r := open_in(arena mut&, bytes);
+    if r == .err { arena mut&.drop() }
+    return r;
+};
+
+open_in := proc(arena: *mut std.heap.ArenaAllocator, bytes: *[]u8) -> Result(SoundError, Reader) {
+    s := arena.allocator();
+    packets := try ogg.open(s, bytes);
+    head := try read_head((try packets mut&.next())? orelse return .truncated);
+    if (try packets mut&.next()) == null { return .truncated }     // (the tags)
     st := Streams{ .head = head, .decoders = s.alloc(*mut StreamDecoder, head.streams).ok orelse return .out_of_memory,
         .buf = s.alloc(f32, MAX_FRAME * 2).ok orelse return .out_of_memory };
     for k: in 0..head.streams {
@@ -580,51 +621,77 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
         d*.decode_gain = head.gain;
         st.decoders[k]* = d;
     }
-    // the stream's length, if its last page says it
-    want := usize.max;
-    if stream.last_granule >= 0 {
-        g := u64.bitcast(stream.last_granule);
-        if g > types.MAX_SAMPLES / u64.from(ch) { return .too_large }
-        want = usize.from(g) - math.min(usize.from(g), head.pre_skip);
-    }
-    pcm := s.alloc(f32, MAX_FRAME * ch).ok orelse return .out_of_memory;
-    out: std.List(f32) = .{ };
-    if want != usize.max {
-        out mut&.reserve(a, want * ch).ok orelse return .out_of_memory;
-    }
-    skip := head.pre_skip;
-    done: usize = 0;
-    for packet: in stream.packets[2..] {
-        n := st mut&.decode(packet*, pcm);
-        if n < 0 {
-            continue;                   // as libopus's players do: a broken packet is dropped
-        }
-        from: usize = 0;
-        un := usize.from(n);
-        if skip > 0 {
-            from = math.min(skip, un);
-            skip -= from;
-        }
-        cnt := math.min(un - from, want - done);
-        if u64.from(done + cnt) > types.MAX_SAMPLES / u64.from(ch) {
-            out mut&.drop(a);
-            return .too_large;
-        }
-        switch out mut&.extend(a, pcm[from * ch..(from + cnt) * ch]) {
-            .ok do { }
-            .err do {
-                out mut&.drop(a);
-                return .out_of_memory;
-            }
-        }
-        done += cnt;
-        if done >= want { break }
-    }
-    switch out mut&.to_owned_slice(a) {
-        .ok => samples: do { return Sound{ .rate = 48000, .channels = u32.truncate(ch), .samples = samples } }
-        .err do {
-            out mut&.drop(a);
-            return .out_of_memory;
+    pcm := s.alloc(f32, MAX_FRAME * head.channels).ok orelse return .out_of_memory;
+    // the first page's position is that of its last frame
+    base: u64 = 0;
+    ahead := packets;
+    count: u64 = 0;
+    while true {
+        packet := (ahead mut&.next().ok orelse break)? orelse break;
+        count += u64.from(samples_in(packet, head.streams));
+        if ahead.granule? => granule: {
+            if granule > 0 { base = u64.bitcast(granule) - math.min(u64.bitcast(granule), count) }
+            break;
         }
     }
+    skip := u64.from(head.pre_skip);
+    frames: ?u64 = null;
+    if packets.last >= 0 { frames = u64.bitcast(packets.last) - math.min(u64.bitcast(packets.last), base + skip) }
+    return Reader{
+        .rate = 48000, .channels = u32.truncate(head.channels), .frames = frames, .skip = skip, .base = base,
+        .packets = packets, .start = packets, .streams = st, .pcm = pcm, .arena = arena*,
+    };
+};
+
+// Frees what `open` allocated.
+Reader.drop := proc(this: *mut Self) {
+    this*.arena mut&.drop();
+    this* = undefined;
+};
+
+// The next packet's samples, interleaved, from -1 to 1, until the next
+// call; none at the end.
+Reader.next := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
+    channels := usize.from(this*.channels);
+    while true {
+        if this*.frames? => all: and this*.after >= this*.skip + all { break }
+        packet := (try this*.packets mut&.next())? orelse break;
+        got := this*.streams mut&.decode(packet, this*.pcm);
+        if got <= 0 { continue }        // as libopus's players do: a broken packet is dropped
+        start := this*.after;
+        end := start + u64.from(got);
+        this*.after = end;
+        if this*.frames? => all: { end = math.min(end, this*.skip + all) }
+        from := math.max(start, this*.skip);
+        if from >= end { continue }
+        this*.at = from - this*.skip;
+        return this*.pcm[usize.from(from - start) * channels..usize.from(end - start) * channels];
+    }
+    this*.at = this*.after - math.min(this*.after, this*.skip);
+    return this*.pcm[0..0];
+};
+
+// What the format's specification asks to decode before a place, for the
+// decoder to have settled there: 80 ms.
+SETTLE: u64 = 3840;
+
+// Goes to a packet that starts at the frame `to` or before it: `next` gives
+// it, and says in `at` where it is. (A packet builds on those before it, so
+// the first samples may differ a little, past hearing, from those of a
+// decoder that came from the start.)
+Reader.seek := proc(this: *mut Self, to: u64) -> Result(SoundError) {
+    this*.packets = this*.start;
+    this*.after = 0;
+    for d: in this*.streams.decoders { d*.reset() }
+    want := math.min(to, 1 << 62) + this*.skip;
+    if want <= SETTLE { return .ok }
+    place := this*.start&.before(i64.from(math.min(want - SETTLE + this*.base, (1 << 63) - 1)))? orelse return .ok;
+    if u64.bitcast(place.granule) < this*.base { return .ok }
+    try this*.packets mut&.go(place);
+    for _ in 0..place.packets {
+        packet := (try this*.packets mut&.next())? orelse return .ok;
+        _ = this*.streams mut&.decode(packet, this*.pcm);
+    }
+    this*.after = u64.bitcast(place.granule) - this*.base;
+    return .ok;
 };

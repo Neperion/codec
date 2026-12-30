@@ -6,6 +6,8 @@
 //     clip := try sound.decode(a, bytes);      // the format from its first bytes
 //     defer clip mut&.drop(a);
 //     clip.samples: interleaved f32 from -1 to 1, clip.channels a frame
+//     song := try sound.open(a, bytes);        // or a piece at a time, from any place
+//     n := try song mut&.read(out);            // n frames
 std := import("std.nox");
 using std.prelude;
 types := import("sound/types.nox");
@@ -20,6 +22,8 @@ export {
     SoundError,
     Format,
     decode,
+    open,
+    Reader,
     format_of,
     wav,
     flac,
@@ -68,4 +72,132 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) 
         .opus do { return opus.decode(a, bytes) }
         .mpeg do { return mp3.decode(a, bytes) }
     }
+};
+
+// A sound read a piece at a time, for one too long to hold decoded: a song
+// played while it is decoded takes the memory of its file and a few
+// kilobytes.
+//
+//     song := try sound.open(a, bytes);
+//     defer song mut&.drop();
+//     n := try song mut&.read(out);        // frames put in `out`; 0 after the last
+//     try song mut&.seek(30 * u64.from(song.rate));
+//
+// `read` and `seek` allocate nothing, wait for nothing and take no lock, so
+// they may be called where a sound card asks for its samples.
+Reader := struct {
+    rate: u32,                  // frames a second
+    channels: u32,              // samples a frame
+    frames: ?u64,               // how many there are, if the file says
+    at: u64 = 0,                // the place of the frame `read` gives next
+    left: *[]f32 = std.mem.empty(f32),      // decoded, not read yet
+    skip: u64 = 0,              // frames up to here are dropped, after a `seek`
+    problem: ?SoundError = null,
+    of: union { wav: wav_codec.Reader, flac: flac_codec.Reader, mpeg: mp3_codec.Reader, ogg: vorbis_codec.Reader, opus: opus_codec.Reader },
+};
+
+// Opens the file `bytes` in any format this library knows; they must stay as
+// long as the reader does.
+open := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
+    format := format_of(bytes)? orelse return .unknown_format;
+    switch format {
+        .wav do {
+            r := try wav.open(a, bytes);
+            return Reader{ .rate = r.rate, .channels = r.channels, .frames = r.frames, .of = .{ .wav = r } };
+        }
+        .flac do {
+            r := try flac.open(a, bytes);
+            return Reader{ .rate = r.rate, .channels = r.channels, .frames = r.frames, .of = .{ .flac = r } };
+        }
+        .mpeg do {
+            r := try mp3.open(a, bytes);
+            return Reader{ .rate = r.rate, .channels = r.channels, .frames = r.frames, .of = .{ .mpeg = r } };
+        }
+        .ogg do {
+            r := try vorbis.open(a, bytes);
+            return Reader{ .rate = r.rate, .channels = r.channels, .frames = r.frames, .of = .{ .ogg = r } };
+        }
+        .opus do {
+            r := try opus.open(a, bytes);
+            return Reader{ .rate = r.rate, .channels = r.channels, .frames = r.frames, .of = .{ .opus = r } };
+        }
+    }
+};
+
+// Frees what `open` allocated (the file's bytes are the caller's).
+Reader.drop := proc(this: *mut Self) {
+    switch this*.of {
+        .wav mut& => r: do { r.drop() }
+        .flac mut& => r: do { r.drop() }
+        .mpeg mut& => r: do { r.drop() }
+        .ogg mut& => r: do { r.drop() }
+        .opus mut& => r: do { r.drop() }
+    }
+    this* = undefined;
+};
+
+// Fills `out` with the next frames, interleaved, and says how many there
+// were: fewer than `out` holds only at the end, and none after it. A
+// damaged file gives what comes before the damage, then the error.
+Reader.read := proc(this: *mut Self, out: *mut []f32) -> Result(SoundError, usize) {
+    channels := usize.from(this*.channels);
+    want := out.len / channels * channels;
+    done: usize = 0;
+    while done < want {
+        if this*.left.len == 0 {
+            if this*.problem? => e: {
+                if done == 0 { return .{ .err = e } }
+                break;
+            }
+            switch this.block() {
+                .ok => some: do { this*.left = some }
+                .err => e: do {
+                    this*.problem = e;
+                    continue;
+                }
+            }
+            if this*.left.len == 0 { break }
+        }
+        n := std.math.min(want - done, this*.left.len);
+        std.mem.copy(out[done..done + n], this*.left[0..n]);
+        this*.left = this*.left[n..];
+        done += n;
+    }
+    this*.at += u64.from(done / channels);
+    return done / channels;
+};
+
+// The next decoded frames, from where `seek` went.
+Reader.block := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
+    while true {
+        some: *[]f32 = std.mem.empty(f32);
+        at: u64 = 0;
+        switch this*.of {
+            .wav mut& => r: do { some = try r.next(); at = r*.at; }
+            .flac mut& => r: do { some = try r.next(); at = r*.at; }
+            .mpeg mut& => r: do { some = try r.next(); at = r*.at; }
+            .ogg mut& => r: do { some = try r.next(); at = r*.at; }
+            .opus mut& => r: do { some = try r.next(); at = r*.at; }
+        }
+        n := u64.from(some.len) / u64.from(this*.channels);
+        if n == 0 or at >= this*.skip { return some }
+        if at + n > this*.skip { return some[usize.from(this*.skip - at) * usize.from(this*.channels)..] }
+    }
+};
+
+// Goes to the frame `to`, forwards or back: `read` goes on from exactly
+// there (past the end, it has nothing more).
+Reader.seek := proc(this: *mut Self, to: u64) -> Result(SoundError) {
+    this*.left = std.mem.empty(f32);
+    this*.problem = null;
+    switch this*.of {
+        .wav mut& => r: do { try r.seek(to) }
+        .flac mut& => r: do { try r.seek(to) }
+        .mpeg mut& => r: do { try r.seek(to) }
+        .ogg mut& => r: do { try r.seek(to) }
+        .opus mut& => r: do { try r.seek(to) }
+    }
+    this*.skip = to;
+    this*.at = to;
+    return .ok;
 };

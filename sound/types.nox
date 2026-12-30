@@ -7,6 +7,8 @@ export {
     SoundError,
     Format,
     after_id3,
+    whole,
+    freed,
     MAX_SAMPLES,
 }
 
@@ -87,4 +89,43 @@ after_id3 := proc(bytes: *[]u8) -> *[]u8 {
         rest = rest[std.math.min(size, rest.len)..];
     }
     return rest;
+};
+
+// All that a format's reader `r` has left, as one sound: what its `decode`
+// gives.
+whole := proc(R: type, a: std.mem.Allocator, r: *mut R) -> Result(SoundError, Sound) {
+    channels := usize.from(r*.channels);
+    frames := r*.frames? orelse 0;
+    if frames > MAX_SAMPLES / u64.from(channels) { return .too_large }
+    out: std.List(f32) = .{ };
+    if frames > 0 { out mut&.reserve(a, usize.from(frames) * channels).ok orelse return .out_of_memory }
+    problem: ?SoundError = null;
+    while problem == null {
+        switch r.next() {
+            .ok => some: do {
+                if some.len == 0 { break }
+                if u64.from(out&.len() + some.len) > MAX_SAMPLES {
+                    problem = .too_large;
+                } else {
+                    switch out mut&.extend(a, some) {
+                        .ok do { }
+                        .err do { problem = .out_of_memory }
+                    }
+                }
+            }
+            .err => e: do { problem = e }
+        }
+    }
+    if problem? => e: {
+        out mut&.drop(a);
+        return .{ .err = e };
+    }
+    samples := out mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+    return Sound{ .rate = r*.rate, .channels = r*.channels, .samples = samples };
+};
+
+// No memory for the next thing, after `items`: they go first.
+freed := proc(T: type, a: std.mem.Allocator, items: *mut []T) -> SoundError {
+    a.free(items);
+    return .out_of_memory;
 };
