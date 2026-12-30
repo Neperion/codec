@@ -18,6 +18,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Animation := gif.Animation;
 Frame := gif.Frame;
 Allocator := std.mem.Allocator;
@@ -56,13 +57,13 @@ chunk_at := proc(bytes: *[]u8, at: *mut usize) -> ?Chunk {
 
 // One picture: a VP8L chunk, or a VP8 chunk with the ALPH chunk before it
 // (`alpha`, maybe empty), as RGBA.
-picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk) -> Result(ImageError, Image) {
+picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk, limits: Limits) -> Result(ImageError, Image) {
     if coded.kind.eq("VP8L"&) {
         w: u32 = 0;
         h: u32 = 0;
-        argb := try vp8l.decode_argb(a, coded.body, w mut&, h mut&);
+        argb := try vp8l.decode_argb(a, coded.body, w mut&, h mut&, limits);
         defer a.free(argb);
-        image := try Image.new(a, w, h);
+        image := try Image.new(a, w, h, limits);
         for p: in image.pixels, v: in argb {
             p* = .{ .r = u8.truncate(v* >> 16), .g = u8.truncate(v* >> 8), .b = u8.truncate(v*), .a = u8.truncate(v* >> 24) };
         }
@@ -71,7 +72,7 @@ picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk) -> Result(ImageError,
     if !coded.kind.eq("VP8 "&) {
         return .{ .corrupt = "a WebP frame without its picture"& };
     }
-    image := try vp8.decode(a, coded.body);
+    image := try vp8.decode(a, coded.body, limits);
     if alpha? => bytes: {
         if read_alpha(a, bytes, image mut&)? => why: {
             image mut&.drop(a);
@@ -139,19 +140,19 @@ read_alpha := proc(a: Allocator, chunk: *[]u8, image: *mut Image) -> ?ImageError
 };
 
 // The first frame (or the only picture).
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    anim := try decode_some(a, bytes, 1);
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    anim := try decode_some(a, bytes, 1, limits);
     image := anim.frames[0]*.image;
     a.free(anim.frames);
     return image;
 };
 
 // Every frame, each the whole canvas as it shows.
-decode_frames := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Animation) {
-    return decode_some(a, bytes, 1 << 20);
+decode_frames := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Animation) {
+    return decode_some(a, bytes, usize.max, limits);
 };
 
-decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageError, Animation) {
+decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> Result(ImageError, Animation) {
     if !looks_like(bytes) { return .unknown_format }
     end := usize.from(std.math.min(u64.from(bytes.len), u64.from(le32(bytes, 4)) + 8));
     file := bytes[0..end];
@@ -159,7 +160,7 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
     first := chunk_at(file, at mut&)? orelse return .truncated;
     // a simple file: one picture
     if first.kind.eq("VP8 "&) or first.kind.eq("VP8L"&) {
-        image := try picture(a, null, first);
+        image := try picture(a, null, first, limits);
         return one_frame(a, image);
     }
     if !first.kind.eq("VP8X"&) or first.body.len < 10 {
@@ -167,7 +168,7 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
     }
     canvas_w := le24(first.body, 4) + 1;
     canvas_h := le24(first.body, 7) + 1;
-    if u64.from(canvas_w) * u64.from(canvas_h) > 1 << 28 { return .too_large }
+    if !limits.allow(u64.from(canvas_w) * u64.from(canvas_h)) { return .too_large }
     animated := first.body[0]* & 2 != 0;
     loops: u32 = 0;
     alpha: ?*[]u8 = null;
@@ -177,16 +178,17 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
             if c.kind.eq("ALPH"&) {
                 alpha = c.body;
             } else if c.kind.eq("VP8 "&) or c.kind.eq("VP8L"&) {
-                image := try picture(a, alpha, c);
+                image := try picture(a, alpha, c, limits);
                 return one_frame(a, image);
             }
         }
     }
     // animated: each ANMF a frame on the canvas, which starts see-through
     list := std.List(Frame){ };
-    canvas := try Image.new(a, canvas_w, canvas_h);
+    canvas := try Image.new(a, canvas_w, canvas_h, limits);
     defer canvas mut&.drop(a);
     for p: in canvas.pixels { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+    made: u64 = 0;                  // the pixels of the frames so far
     clear_after := false;
     last_key := false;
     last_x: u32 = 0;
@@ -206,6 +208,8 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
         fw := le24(c.body, 6) + 1;
         fh := le24(c.body, 9) + 1;
         duration := le24(c.body, 12);
+        made += u64.from(canvas.pixels.len);
+        if !limits.allow(made) { return frames_failed(a, list mut&, .too_large) }
         flags := c.body[15]*;
         blend := flags & 2 == 0;
         if u64.from(fx) + u64.from(fw) > u64.from(canvas_w) or u64.from(fy) + u64.from(fh) > u64.from(canvas_h) {
@@ -226,7 +230,7 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
             }
         }
         piece_chunk := coded? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame without its picture"& });
-        piece := switch_picture(a, frame_alpha, piece_chunk)? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame that doesn't decode"& });
+        piece := switch_picture(a, frame_alpha, piece_chunk, limits)? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame that doesn't decode"& });
         defer piece mut&.drop(a);
         // as libwebp's WebPAnimDecoder: a key frame starts from a clear
         // canvas and isn't blended; otherwise the last frame's area is
@@ -260,7 +264,7 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
                 dst* = over(src, dst*) if blend and !key and !cleared else src;
             }
         }
-        frame := Image.new(a, canvas_w, canvas_h).ok orelse return frames_failed(a, list mut&, .out_of_memory);
+        frame := Image.new(a, canvas_w, canvas_h, limits).ok orelse return frames_failed(a, list mut&, .out_of_memory);
         std.mem.copy(frame.pixels, canvas.pixels);
         if !list mut&.append(a, .{ .image = frame, .delay = f32.from(duration) / 1000.0 }).ok {
             frame mut&.drop(a);
@@ -281,8 +285,8 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
     return Animation{ .width = canvas_w, .height = canvas_h, .frames = frames, .loops = loops };
 };
 
-switch_picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk) -> ?Image {
-    switch picture(a, alpha, coded) {
+switch_picture := proc(a: Allocator, alpha: ?*[]u8, coded: Chunk, limits: Limits) -> ?Image {
+    switch picture(a, alpha, coded, limits) {
         .ok => image: do { return image }
         .err do { return null }
     }

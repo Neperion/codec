@@ -15,7 +15,6 @@ export {
     Decoder,
     Size,
     encode,
-    encode_with,
     Options,
     Chroma,
     exif_orientation,
@@ -24,6 +23,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 // Where the n-th coefficient of the zigzag order is in the 8x8 block.
@@ -240,6 +240,7 @@ Component := struct {
 Decoder := struct {
     a: Allocator,
     bytes: *[]u8,
+    limits: Limits,
     width: u32 = 0,
     height: u32 = 0,
     progressive: bool = false,
@@ -323,25 +324,25 @@ big16 := proc(b: *[]u8, at: usize) -> usize {
 // Reads a JPEG picture; `drop` it with the same allocator. A file that ends
 // too soon, once its picture has begun, gives what came: the rest is grey
 // (or, progressive, coarser), as libjpeg does.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    return read(a, bytes, false);
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    return read(a, bytes, false, limits);
 };
 
 // `decode`, but `.truncated` for a file that is cut short, wherever that is
 // (for a camera's pictures: the next one is better than half of this one).
-decode_whole := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    return read(a, bytes, true);
+decode_whole := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    return read(a, bytes, true, limits);
 };
 
-read := proc(a: Allocator, bytes: *[]u8, whole: bool) -> Result(ImageError, Image) {
-    d := try open(a, bytes, .whole);
+read := proc(a: Allocator, bytes: *[]u8, whole: bool, limits: Limits) -> Result(ImageError, Image) {
+    d := try open(a, bytes, .whole, limits);
     defer d mut&.drop();
-    image := try Image.new(a, d&.out_width(), d&.out_height());
+    image := try Image.new(a, d&.out_width(), d&.out_height(), limits);
     if (d mut&.read_all(image.pixels, whole)).err => e: {
         image mut&.drop(a);
         return e;
     }
-    return orient(a, image, d.orientation);
+    return orient(a, image, d.orientation, limits);
 };
 
 // How wide and high a picture is made, of what the file holds (rounded up).
@@ -356,7 +357,7 @@ Size := union { whole:, half:, quarter:, eighth: };
 //     defer d mut&.drop();
 //     row := try a.alloc(Rgba, usize.from(d&.out_width()));
 //     while try d mut&.rows(row) > 0 { ... }
-open := proc(a: Allocator, bytes: *[]u8, size: Size) -> Result(ImageError, Decoder) {
+open := proc(a: Allocator, bytes: *[]u8, size: Size, limits: Limits = .{ }) -> Result(ImageError, Decoder) {
     if bytes.len < 4 or bytes[0]* != 0xff or bytes[1]* != 0xd8 {
         return .unknown_format;
     }
@@ -367,7 +368,7 @@ open := proc(a: Allocator, bytes: *[]u8, size: Size) -> Result(ImageError, Decod
         .quarter do { eighths = 2 }
         .eighth do { eighths = 1 }
     }
-    d := Decoder{ .a = a, .bytes = bytes, .size = eighths };
+    d := Decoder{ .a = a, .bytes = bytes, .limits = limits, .size = eighths };
     if (d mut&.begin()).err => e: {
         d mut&.drop();
         return e;
@@ -499,7 +500,7 @@ Decoder.frame := proc(this: *mut Self, body: *[]u8, progressive: bool) -> Result
     if count != 1 and count != 3 and count != 4 { return .{ .unsupported = "a JPEG with that many colour components"& } }
     this*.count = count;            // (only now: `drop` goes by it)
     if body.len < 6 + this*.count * 3 { return .truncated }
-    if u64.from(this*.width) * u64.from(this*.height) > 1 << 28 { return .too_large }
+    if !this*.limits.allow(u64.from(this*.width) * u64.from(this*.height)) { return .too_large }
     for i: in 0..this*.count {
         c := this*.comps[i] mut&;
         c*.id = body[6 + i * 3]*;
@@ -1237,13 +1238,13 @@ exif_orientation := proc(tiff: *[]u8) -> u8 {
 
 // Turns the picture upright: EXIF's orientations 2 to 8 (mirrored,
 // rotated, both).
-orient := proc(a: Allocator, image: Image, orientation: u8) -> Result(ImageError, Image) {
+orient := proc(a: Allocator, image: Image, orientation: u8, limits: Limits) -> Result(ImageError, Image) {
     if orientation <= 1 or orientation > 8 { return image }
     w := image.width;
     h := image.height;
     swap := orientation >= 5;
     copy := image;
-    out := Image.new(a, h if swap else w, w if swap else h).ok orelse return dropped(a, copy mut&);
+    out := Image.new(a, h if swap else w, w if swap else h, limits).ok orelse return dropped(a, copy mut&);
     for y: in 0..h {
         for x: in 0..w {
             // where pixel (x, y) of the stored picture goes
@@ -1464,14 +1465,12 @@ transform_8 := proc(v: *mut [64]f32, at: usize, step: usize) {
     v*[at + 7 * step] = near - high;
 };
 
-// The picture as a baseline JPEG at quality 90, allocated with `a`.
-encode := proc(a: Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
-    return encode_with(a, image, .{ });
-};
-
+// The picture as a baseline JPEG, allocated with `a`: at quality 90 unless
+// `options` says otherwise.
+//
 // JPEG has no opacity: it is left out, whatever the colours under it. A
 // picture whose pixels are all grey is written without colours.
-encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(ImageError, *mut []u8) {
+encode := proc(a: Allocator, image: *Image, options: Options = .{ }) -> Result(ImageError, *mut []u8) {
     if image*.width == 0 or image*.height == 0 or image*.width > 65535 or image*.height > 65535 {
         return .{ .unsupported = "JPEG pictures are 1 to 65535 pixels across"& };
     }

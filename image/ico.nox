@@ -20,6 +20,7 @@ export {
 
 Image := types.Image;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 le16 := proc(b: *[]u8, at: usize) -> u32 {
@@ -84,14 +85,14 @@ entries := proc(bytes: *[]u8, out: *mut []Entry) -> Result(ImageError, usize) {
 };
 
 // The largest picture (the most colours among those as large).
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    icon := try decode_icon(a, bytes, 0);
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    icon := try decode_icon(a, bytes, 0, limits);
     return icon.image;
 };
 
 // The picture nearest `side` pixels across (the smallest at least that
 // large, else the largest); 0: the largest.
-decode_icon := proc(a: Allocator, bytes: *[]u8, side: u32) -> Result(ImageError, Icon) {
+decode_icon := proc(a: Allocator, bytes: *[]u8, side: u32, limits: Limits = .{ }) -> Result(ImageError, Icon) {
     list: [256]Entry = undefined;
     count := std.math.min(try entries(bytes, list mut&), 256);
     pick: usize = 0;
@@ -116,9 +117,9 @@ decode_icon := proc(a: Allocator, bytes: *[]u8, side: u32) -> Result(ImageError,
     data := bytes[start..start + usize.from(e.size)];
     image: Image = undefined;
     if data.starts_with("\x89PNG\r\n\x1a\n"&) {
-        image = try png.decode(a, data);
+        image = try png.decode(a, data, limits);
     } else {
-        image = try bmp.decode_dib(a, data, 0, 0, true);
+        image = try bmp.decode_dib(a, data, 0, 0, true, limits);
     }
     return Icon{ .image = image, .hot_x = e.hot_x, .hot_y = e.hot_y };
 };

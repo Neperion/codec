@@ -14,6 +14,7 @@ export {
 }
 
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 // ---------------------------------------------------------------- bits
@@ -603,7 +604,7 @@ stream := proc(a: Allocator, bits: *mut Bits, width: u32, height: u32) -> Result
 
 // A VP8L chunk: its header (signature 0x2f, the size, whether opacity is
 // used), then the image stream. Returns 0xAARRGGBB pixels and the size.
-decode_argb := proc(a: Allocator, chunk: *[]u8, width: *mut u32, height: *mut u32) -> Result(ImageError, *mut []u32) {
+decode_argb := proc(a: Allocator, chunk: *[]u8, width: *mut u32, height: *mut u32, limits: Limits) -> Result(ImageError, *mut []u32) {
     if chunk.len < 5 { return .truncated }
     if chunk[0]* != 0x2f { return .{ .corrupt = "a VP8L chunk without its signature"& } }
     bits := Bits{ .data = chunk[1..] };
@@ -611,6 +612,6 @@ decode_argb := proc(a: Allocator, chunk: *[]u8, width: *mut u32, height: *mut u3
     height* = bits mut&.read(14) + 1;
     _ = bits mut&.read(1);
     if bits mut&.read(3) != 0 { return .{ .unsupported = "VP8L versions after 0"& } }
-    if u64.from(width*) * u64.from(height*) > 1 << 28 { return .too_large }
+    if !limits.allow(u64.from(width*) * u64.from(height*)) { return .too_large }
     return decode_stream(a, bits mut&, width*, height*);
 };

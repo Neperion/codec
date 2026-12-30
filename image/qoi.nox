@@ -18,6 +18,7 @@ sub := proc(a: u8, b: u8) -> u8 {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 
 OP_INDEX: u8 = 0x00;
 OP_DIFF: u8 = 0x40;
@@ -37,7 +38,7 @@ big32 := proc(b: *[]u8) -> u32 {
 };
 
 // Reads a QOI picture; `drop` it with the same allocator.
-decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     if bytes.len < 14 + 8 {
         return .truncated;
     }
@@ -50,7 +51,12 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) 
     if width == 0 or height == 0 or (channels != 3 and channels != 4) {
         return .{ .corrupt = "a QOI header with no pixels or a wrong channel count"& };
     }
-    image := try Image.new(a, width, height);
+    // (a byte stands for at most 62 pixels: a file with too few of them for
+    // its size takes no memory)
+    if u64.from(width) * u64.from(height) / 62 > u64.from(bytes.len) {
+        return .truncated;
+    }
+    image := try Image.new(a, width, height, limits);
     seen: [64]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 }].repeat(64);
     p := Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 };
     at: usize = 14;

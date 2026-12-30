@@ -15,6 +15,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 le16 := proc(b: *[]u8, at: usize) -> u32 {
@@ -83,7 +84,7 @@ pixel := proc(bytes: *[]u8, at: usize, bits: u32, grey: bool, alpha_bits: u32) -
 };
 
 // Reads a TGA picture; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     if bytes.len < 18 {
         return .truncated;
     }
@@ -126,7 +127,12 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
         at += map_length * entry;
     }
     step := usize.from((bits + 7) / 8);
-    image := try Image.new(a, width, height);
+    // (a run of at most 128 pixels takes a byte and one of them: a file with
+    // too few bytes for its size takes no memory)
+    least := u64.from(width) * u64.from(height);
+    if rle { least = least / 128 * u64.from(1 + step) } else { least *= u64.from(step) }
+    if least > u64.from(bytes.len) { return .truncated }
+    image := try Image.new(a, width, height, limits);
     count := usize.from(width) * usize.from(height);
     w := usize.from(width);
     h := usize.from(height);

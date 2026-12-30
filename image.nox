@@ -28,6 +28,7 @@ export {
     Rgba,
     ImageError,
     Format,
+    Limits,
     decode,
     format_of,
     info,
@@ -50,6 +51,7 @@ Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
 Format := types.Format;
+Limits := types.Limits;
 qoi := qoi_codec;
 bmp := bmp_codec;
 png := png_codec;
@@ -97,19 +99,20 @@ format_of := proc(bytes: *[]u8) -> ?Format {
     return null;
 };
 
-// Reads a picture in any format this library knows.
-decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+// Reads a picture in any format this library knows; `drop` it with the same
+// allocator.
+decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     format := format_of(bytes)? orelse return .unknown_format;
     switch format {
-        .qoi do { return qoi.decode(a, bytes) }
-        .bmp do { return bmp.decode(a, bytes) }
-        .png do { return png.decode(a, bytes) }
-        .jpeg do { return jpeg.decode(a, bytes) }
-        .gif do { return gif.decode(a, bytes) }
-        .tga do { return tga.decode(a, bytes) }
-        .ico do { return ico.decode(a, bytes) }
-        .hdr do { return hdr.decode(a, bytes) }
-        .webp do { return webp.decode(a, bytes) }
+        .qoi do { return qoi.decode(a, bytes, limits) }
+        .bmp do { return bmp.decode(a, bytes, limits) }
+        .png do { return png.decode(a, bytes, limits) }
+        .jpeg do { return jpeg.decode(a, bytes, limits) }
+        .gif do { return gif.decode(a, bytes, limits) }
+        .tga do { return tga.decode(a, bytes, limits) }
+        .ico do { return ico.decode(a, bytes, limits) }
+        .hdr do { return hdr.decode(a, bytes, limits) }
+        .webp do { return webp.decode(a, bytes, limits) }
     }
 };
 
