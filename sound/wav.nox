@@ -6,6 +6,8 @@ types := import("types.nox");
 
 export {
     decode,
+    open,
+    Reader,
     encode,
     Encoding,
 }
@@ -22,8 +24,35 @@ le32 := proc(b: *[]u8, at: usize) -> u32 {
     return le16(b, at) | le16(b, at + 2) << 16;
 };
 
-// Reads a WAV file; `drop` it with the same allocator.
+// Reads a whole WAV file; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    r := try open(a, bytes);
+    defer r mut&.drop();
+    clip := try Sound.new(a, r.rate, r.channels, r.frames?);
+    r&.convert(clip.samples, 0);
+    return clip;
+};
+
+// Frames in a block of a Reader's.
+BLOCK: u64 = 1024;
+
+// A WAV file read a block at a time.
+Reader := struct {
+    a: Allocator,
+    rate: u32,
+    channels: u32,
+    frames: ?u64,               // how many there are
+    at: u64 = 0,                // the place of the last block `next` gave
+    after: u64 = 0,             // and of the one that follows
+    data: *[]u8,
+    size: usize,                // bytes a sample
+    float: bool,
+    pcm: *mut []f32,
+};
+
+// Opens the file `bytes`, which must stay as long as the reader does; all
+// the memory reading it takes is allocated here.
+open := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
     if bytes.len < 12 or !bytes.starts_with("RIFF"&) or !bytes[8..12].eq("WAVE"&) {
         return .unknown_format;
     }
@@ -73,35 +102,63 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
             }
             size := usize.from(bits / 8);
             frames := u64.from(len / (size * usize.from(channels)));
-            clip := try Sound.new(a, rate, channels, frames);
-            data := bytes[body_at..];
-            for s: in clip.samples, i: in 0.. {
-                e := i * size;
-                v: f32 = 0.0;
-                if float {
-                    if bits == 32 {
-                        v = f32.bitcast(le32(data, e));
-                    } else {
-                        v = f32.from(f64.bitcast(u64.from(le32(data, e)) | u64.from(le32(data, e + 4)) << 32));
-                    }
-                } else {
-                    switch bits {
-                        8 do { v = (f32.from(data[e]*) - 128.0) / 128.0 }
-                        16 do { v = f32.from(i16.bitcast(u16.truncate(le16(data, e)))) / 32768.0 }
-                        24 do {
-                            raw := le16(data, e) | u32.from(data[e + 2]*) << 16;
-                            v = f32.from(i32.bitcast(raw << 8) >> 8) / 8388608.0;
-                        }
-                        else { v = f32.from(f64.from(i32.bitcast(le32(data, e))) / 2147483648.0) }
-                    }
-                }
-                s* = v;
-            }
-            return clip;
+            pcm := a.alloc(f32, usize.from(std.math.min(frames, BLOCK)) * usize.from(channels)).ok orelse return .out_of_memory;
+            return Reader{ .a = a, .rate = rate, .channels = channels, .frames = frames, .data = bytes[body_at..], .size = size, .float = float, .pcm = pcm };
         }
         at = body_at + len + (len & 1);         // chunks are padded to even lengths
     }
     return .{ .corrupt = "a WAV without data"& };
+};
+
+// Frees what `open` allocated.
+Reader.drop := proc(this: *mut Self) {
+    this*.a.free(this*.pcm);
+    this* = undefined;
+};
+
+// The next block's samples, interleaved, from -1 to 1, until the next call;
+// none at the end.
+Reader.next := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
+    this*.at = this*.after;
+    n := std.math.min(BLOCK, this*.frames? - this*.after);
+    out := this*.pcm[0..usize.from(n) * usize.from(this*.channels)];
+    this.convert(out, usize.from(this*.after) * usize.from(this*.channels));
+    this*.after += n;
+    return out;
+};
+
+// Goes to the frame `to`, or the end.
+Reader.seek := proc(this: *mut Self, to: u64) -> Result(SoundError) {
+    this*.after = std.math.min(to, this*.frames?);
+    return .ok;
+};
+
+// The samples from the `first` on, into `out`.
+Reader.convert := proc(this: *Self, out: *mut []f32, first: usize) {
+    size := this*.size;
+    data := this*.data[first * size..];
+    for s: in out, i: usize in 0.. {
+        e := i * size;
+        v: f32 = 0.0;
+        if this*.float {
+            if size == 4 {
+                v = f32.bitcast(le32(data, e));
+            } else {
+                v = f32.from(f64.bitcast(u64.from(le32(data, e)) | u64.from(le32(data, e + 4)) << 32));
+            }
+        } else {
+            switch size {
+                1 do { v = (f32.from(data[e]*) - 128.0) / 128.0 }
+                2 do { v = f32.from(i16.bitcast(u16.truncate(le16(data, e)))) / 32768.0 }
+                3 do {
+                    raw := le16(data, e) | u32.from(data[e + 2]*) << 16;
+                    v = f32.from(i32.bitcast(raw << 8) >> 8) / 8388608.0;
+                }
+                else { v = f32.from(f64.from(i32.bitcast(le32(data, e))) / 2147483648.0) }
+            }
+        }
+        s* = v;
+    }
 };
 
 // How `wav.encode` writes the samples.

@@ -62,6 +62,24 @@ thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly th
 about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
 
+A JPEG can also be read a few rows at a time, and made smaller while it is
+read, for a thumbnail or a picture that never has to be whole in memory:
+
+```nox
+d := try image.jpeg.open(a, bytes, .quarter);       // or .whole, .half, .eighth
+defer d mut&.drop();
+rows := try a.alloc(image.Rgba, usize.from(d&.out_width()) * 16);
+defer a.free(rows);
+while true {
+    n := try d mut&.rows(rows);                     // up to 16 rows, 0 after the last
+    if n == 0 { break }
+    ...
+}
+```
+
+All the memory is taken by `open`. The rows come as the file has them:
+`d.orientation` is how its EXIF says to turn them (`image.decode` does).
+
 Pictures can be read and written on any number of threads at once, each
 call with an allocator its thread may use.
 
@@ -76,9 +94,9 @@ call with an allocator its thread may use.
 - `image.info` gives the size `decode` would, and the EXIF orientation it
   turns a JPEG by (5 to 8: the sides change places; `width` and `height`
   are those of the upright picture). The first 128 KB of a file are nearly
-  always enough; `.truncated` asks for more. To plan memory: `decode` takes
-  at most 12 bytes a pixel for a JPEG while it works, and the picture it
-  gives is 4.
+  always enough; `.truncated` asks for more. To plan memory: the picture
+  `decode` gives takes 4 bytes a pixel, and a JPEG next to nothing more
+  while it is read, unless it is progressive (up to 8 bytes a pixel more).
 - PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
   and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
   the fixed codes or with its own, whichever is smallest), in the smallest
@@ -108,8 +126,9 @@ call with an allocator its thread may use.
 - JPEG: baseline and progressive, any chroma subsampling (smoothly
   upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
   inverted ones too), turned upright by its EXIF orientation. Within 3
-  levels of libjpeg's output (Pillow's), a 12-megapixel photo in about
-  0.3 s (-O fast). Not read: arithmetic coding, lossless and 12-bit JPEG.
+  levels of libjpeg's output (Pillow's), at the smaller sizes too, a
+  12-megapixel photo in about 0.1 s (-O fast), or 0.04 s for one an eighth
+  as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
   A file cut short gives what there is of its picture, as libjpeg does
   (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
   refuses it with `.truncated`.
@@ -132,6 +151,25 @@ defer clip mut&.drop(a);
 // clip.rate, clip.channels, clip.samples: *mut []f32 (interleaved, -1 to 1)
 file := try sound.wav.encode(a, clip&, .pcm16);                        // or .float32
 ```
+
+A long one, such as a game's music, is better read a piece at a time. That
+takes the file and one block of samples in memory (a 3-minute MP3: 14 MB
+for the whole program, 65 MB with `decode`):
+
+```nox
+song := try sound.open(a, bytes);                   // any of the formats; bytes must stay
+defer song mut&.drop();
+try song mut&.seek(30 * u64.from(song.rate));       // half a minute in, exactly
+n := try song mut&.read(out mut&[0..]);             // out: [1024]f32. n frames; fewer than fit: the end
+// song.rate, song.channels, song.at (frames so far), song.frames: ?u64 (all of them, if the file says)
+```
+
+All the memory is taken by `open`, so `read` can run where sound must not
+wait, as in a sound card's callback. After a `seek`, the samples are the ones
+`decode` gives at that place. For Opus, whose decoder never quite forgets
+what came before, they are as good as that from 80 ms on, which `seek`
+decodes first. A `seek` in a 3-minute song takes about 0.1 ms in an MP3
+and 2 to 4 ms in the others; `read` takes under 1 ms for 512 frames.
 
 Ogg Vorbis comes out as libvorbis gives it (to float rounding on the
 tests), about 800 times faster than real time for stereo at 44.1 kHz
@@ -177,12 +215,14 @@ picture, up to 268 million pixels; `image.info` gives the size first.
 ## Layout
 
 - `codec.nox`: both parts under one name.
+- [`design.md`](design.md): why it is made this way, and what shows that it works.
 - `image.nox`, `image/`: codec.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
   loops, HDR within 3 levels of the floats read in Python), JPEGs cut
-  short against djpeg's pictures and at every byte, what the
+  short against djpeg's pictures and at every byte, JPEGs by rows and at
+  smaller sizes against libjpeg's, what the
   encoders write read back (PNG in each colour layout, JPEG at each size
   around a unit, TGA, ICO and CUR hot spots, HDR within RGBE's precision),
   and all of it on four threads at once (`tests/make_images.py` makes
@@ -196,7 +236,8 @@ picture, up to 268 million pixels; `image.info` gives the size first.
   `tests/make_mpeg_audio.py` makes them), Opus files from libopus (each
   mode, 2.5 to 60 ms frames, mono, stereo, 5.1, lost packets, an output
   gain, modes switching) against libopus 1.5.2's output (`tests/make_opus.py`
-  with `tests/opus_ref.c`), an MP3 between ID3 tags, and a WAV round trip.
+  with `tests/opus_ref.c`), an MP3 between ID3 tags, a WAV round trip, and
+  each format read in pieces and after jumps, against `decode`.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
   codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.

@@ -14,6 +14,8 @@ tables := import("mp3_tables.nox");
 
 export {
     decode,
+    open,
+    Reader,
     looks_like,
 }
 
@@ -1460,15 +1462,43 @@ looks_like := proc(bytes: *[]u8) -> bool {
 
 // Reads an MP3 or MP2 file; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
-    data := without_end_tags(types.after_id3(bytes));
-    d := a.create(Decoder).ok orelse return .out_of_memory;
-    defer a.destroy(d);
-    s := a.create(Scratch).ok orelse return .out_of_memory;
-    defer a.destroy(s);
-    pcm := a.alloc(f32, 1152 * 2).ok orelse return .out_of_memory;
-    defer a.free(pcm);
-    d.clear();
+    r := try open(a, bytes);
+    defer r mut&.drop();
+    clip := try types.whole(Reader, a, r mut&);
+    if clip.samples.len == 0 {
+        clip mut&.drop(a);
+        return .{ .corrupt = "the MPEG audio frames hold no samples"& };
+    }
+    return clip;
+};
 
+// What decoding needs besides the file.
+Work := struct {
+    decoder: Decoder,
+    scratch: Scratch,
+    pcm: [1152 * 2]f32,
+};
+
+// An MP3 or MP2 file read a frame at a time.
+Reader := struct {
+    a: Allocator,
+    rate: u32,
+    channels: u32,
+    frames: ?u64,               // how many there are, if the file says
+    at: u64 = 0,                // the place of the last block `next` gave
+    data: *[]u8,                // the frames with sound
+    offset: usize = 0,          // where the next one is
+    index: u64 = 0,             // how many came before it
+    layer: u32,
+    delay: u64,                 // samples a channel the encoder put before the sound
+    block: usize,               // samples a channel in a frame
+    work: *mut Work,
+};
+
+// Opens the file `bytes`, which must stay as long as the reader does; all
+// the memory reading it takes is allocated here.
+open := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
+    data := without_end_tags(types.after_id3(bytes));
     // the first frame: the stream's rate and channels, and a Xing/Info tag
     free_format: usize = 0;
     first_size: usize = 0;
@@ -1478,84 +1508,130 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
     }
     data = data[first..];
     h := data[0..HDR_SIZE];
-    channels: usize = 1 if is_mono(h) else 2;
-    hz := sample_rate_hz(h);
     layer := 4 - layer_bits(h);
-    to_skip: usize = 0;
-    expect: u64 = 0;                    // samples in all (0: not known)
+    delay: u64 = 0;
+    frames: ?u64 = null;
     if layer == 3 {
         tag := VbrTag{ };
-        found := check_vbr_tag(data[0..first_size], s*.gr_info mut&, tag mut&);
+        gr: [4]GrInfo = undefined;
+        found := check_vbr_tag(data[0..first_size], gr mut&, tag mut&);
         if found > 0 {
-            to_skip = usize.from(std.math.max(tag.delay, 0)) * channels;
-            expect = u64.from(frame_samples(h) * channels) * u64.from(tag.frames);
-            expect -= std.math.min(expect, u64.from(to_skip));
-            pad := u64.from(std.math.max(tag.padding, 0)) * u64.from(channels);
-            if pad > 0 and expect >= pad {
-                expect -= pad;
-            }
-            if expect == 0 {
+            delay = u64.from(std.math.max(tag.delay, 0));
+            n := u64.from(frame_samples(h)) * u64.from(tag.frames);
+            n -= std.math.min(n, delay);
+            pad := u64.from(std.math.max(tag.padding, 0));
+            if n >= pad { n -= pad }
+            if n == 0 {
                 return .{ .corrupt = "the MP3's tag says it has no samples"& };
             }
+            frames = n;
         }
         if found != 0 {
             data = data[first_size..];  // the tag's frame has no sound
         }
     }
-    if expect > types.MAX_SAMPLES {
-        return .too_large;
-    }
+    work := a.create(Work).ok orelse return .out_of_memory;
+    work*.decoder mut&.clear();
+    return Reader{
+        .a = a, .rate = sample_rate_hz(h), .channels = 1 if is_mono(h) else 2, .frames = frames,
+        .data = data, .layer = layer, .delay = delay, .block = frame_samples(h), .work = work,
+    };
+};
 
-    out: std.List(f32) = .{ };
-    if expect > 0 {
-        out mut&.reserve(a, usize.from(expect) + 1152 * 2).ok orelse return .out_of_memory;
-    }
+// Frees what `open` allocated.
+Reader.drop := proc(this: *mut Self) {
+    this*.a.destroy(this*.work);
+    this* = undefined;
+};
+
+// The next frame's samples, interleaved, from -1 to 1, until the next call;
+// none at the end.
+Reader.next := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
+    work := this*.work;
+    pcm := work*.pcm mut&[0..];
+    channels := usize.from(this*.channels);
     info := FrameInfo{ };
     while true {
-        n := d.decode_frame(s, data, pcm, info mut&);
-        if n != 0 {
-            if info.hz != hz or info.layer != layer {
-                break;                  // another stream follows: keep the first
-            }
-            if info.channels != channels {
-                // (streams may go from stereo to mono and back: the first
-                // frame's channels are kept, mono frames doubled, stereo ones mixed)
-                if channels == 2 {
-                    for k: in 0..n by -1 {
-                        pcm[2 * k]* = pcm[k]*;
-                        pcm[2 * k + 1]* = pcm[k]*;
-                    }
-                } else {
-                    for k: in 0..n {
-                        pcm[k]* = (pcm[2 * k]* + pcm[2 * k + 1]*) * 0.5;
-                    }
+        n := work*.decoder mut&.decode_frame(work*.scratch mut&, this*.data[this*.offset..], pcm, info mut&);
+        this*.offset += info.frame_bytes;
+        if info.frame_bytes == 0 { return pcm[0..0] }
+        if info.layer == 0 { continue }         // (skipped: not a frame)
+        start := this*.index;
+        if n == 0 { continue }
+        this*.index += u64.from(n);
+        if info.hz != this*.rate or info.layer != this*.layer {
+            return pcm[0..0];                   // another stream follows: keep the first
+        }
+        if info.channels != channels {
+            // (streams may go from stereo to mono and back: the first
+            // frame's channels are kept, mono frames doubled, stereo ones mixed)
+            if channels == 2 {
+                for k: in 0..n by -1 {
+                    pcm[2 * k]* = pcm[k]*;
+                    pcm[2 * k + 1]* = pcm[k]*;
                 }
-            }
-            count := n * channels;
-            skip := std.math.min(count, to_skip);
-            to_skip -= skip;
-            if u64.from(out&.len() + count - skip) > types.MAX_SAMPLES {
-                out mut&.drop(a);
-                return .too_large;
-            }
-            switch out mut&.extend(a, pcm[skip..count]) {
-                .ok do { }
-                .err do {
-                    out mut&.drop(a);
-                    return .out_of_memory;
-                }
+            } else {
+                for k: in 0..n { pcm[k]* = (pcm[2 * k]* + pcm[2 * k + 1]*) * 0.5 }
             }
         }
-        if info.frame_bytes == 0 { break }
-        data = data[info.frame_bytes..];
+        // without what the encoder put before the sound and after it
+        end := start + u64.from(n);
+        if this*.frames? => all: { end = std.math.min(end, this*.delay + all) }
+        from := std.math.max(start, this*.delay);
+        if from >= end {
+            if start >= this*.delay { return pcm[0..0] }
+            continue;
+        }
+        this*.at = from - this*.delay;
+        return pcm[usize.from(from - start) * channels..usize.from(end - start) * channels];
     }
-    if expect > 0 and u64.from(out&.len()) > expect {
-        out mut&.truncate(usize.from(expect));
+};
+
+// Goes to the frame that holds the sample `to`, or to one before it: `next`
+// gives it, and says in `at` where it is. The headers say where each frame
+// is, from the first on; decoding starts early enough for the bits and the
+// sound that a frame takes from the ones before it.
+Reader.seek := proc(this: *mut Self, to: u64) -> Result(SoundError) {
+    KEPT := 64;
+    places: [KEPT]usize = [0].repeat(KEPT);
+    target := (std.math.min(to, 1 << 62) + this*.delay) / u64.from(this*.block);
+    at: usize = 0;
+    n: u64 = 0;
+    free_format: usize = 0;
+    while n < target and at + HDR_SIZE < this*.data.len {
+        places[usize.from(n) % KEPT] = at;
+        h := this*.data[at..];
+        size := frame_bytes(h, free_format) + padding(h) if header_valid(h) else 0;
+        if size == 0 or at + size + HDR_SIZE > this*.data.len or !header_compare(h, this*.data[at + size..]) {
+            size = 0;
+            at += find_frame(this*.data[at..], free_format mut&, size mut&);
+            if size == 0 { break }
+            places[usize.from(n) % KEPT] = at;
+        }
+        at += size;
+        n += 1;
     }
-    if out&.len() == 0 {
-        out mut&.drop(a);
-        return .{ .corrupt = "the MPEG audio frames hold no samples"& };
+    // back over the two frames whose sound goes on into this one (the filter
+    // holds some of the last one's, which holds some of the one before), and
+    // over what fills the reservoir for the first of them
+    back := std.math.min(n, 2);
+    start := places[usize.from(n - back) % KEPT] if back > 0 else at;
+    whole := start;
+    while back < n and back < u64.from(KEPT) - 1 and whole - start < MAX_BITRESERVOIR_BYTES + 38 * usize.from(back - 2) {
+        back += 1;
+        start = places[usize.from(n - back) % KEPT];
     }
-    samples := out mut&.to_owned_slice(a).ok orelse return .out_of_memory;
-    return Sound{ .rate = hz, .channels = u32.truncate(channels), .samples = samples };
+    this*.work*.decoder mut&.clear();
+    this*.work*.decoder.free_format_bytes = free_format;
+    this*.offset = start;
+    this*.index = (n - back) * u64.from(this*.block);
+    // these are decoded and dropped
+    pcm := this*.work*.pcm mut&[0..];
+    info := FrameInfo{ };
+    for _ in 0..back {
+        _ = this*.work*.decoder mut&.decode_frame(this*.work*.scratch mut&, this*.data[this*.offset..], pcm, info mut&);
+        this*.offset += info.frame_bytes;
+    }
+    this*.index = n * u64.from(this*.block);
+    return .ok;
 };

@@ -11,6 +11,8 @@ ogg := import("ogg.nox");
 
 export {
     decode,
+    open,
+    Reader,
 }
 
 Sound := types.Sound;
@@ -868,12 +870,9 @@ Decoder := struct {
 };
 
 // The headers: identification, comment, setup.
-Decoder.new := proc(s: Allocator, packets: *[]*[]u8) -> Result(SoundError, Self) {
-    if packets.len < 3 {
-        return .truncated;
-    }
+Decoder.new := proc(s: Allocator, packets: *mut ogg.Reader) -> Result(SoundError, Self) {
     // identification
-    bits := try header(packets[0]*, 1);
+    bits := try header(packets, 1);
     b := bits mut&;
     if b.read(32) != 0 {
         return .{ .unsupported = "a Vorbis stream of a version after Vorbis I"& };
@@ -891,9 +890,9 @@ Decoder.new := proc(s: Allocator, packets: *[]*[]u8) -> Result(SoundError, Self)
     if channels == 0 or rate == 0 or short < 64 or long > 8192 or short > long {
         return .{ .corrupt = "a Vorbis stream without channels, rate or valid block sizes"& };
     }
-    _ = try header(packets[1]*, 3);
+    _ = try header(packets, 3);
     // setup
-    bits = try header(packets[2]*, 5);
+    bits = try header(packets, 5);
     books := s.alloc(Codebook, usize.from(b.read(8)) + 1).ok orelse return .out_of_memory;
     for book: in books {
         book* = try read_codebook(s, b);
@@ -966,8 +965,9 @@ Decoder.new := proc(s: Allocator, packets: *[]*[]u8) -> Result(SoundError, Self)
     return d;
 };
 
-// A header packet of `kind`, read up to its "vorbis".
-header := proc(packet: *[]u8, kind: u8) -> Result(SoundError, Bits) {
+// The next packet, a header of `kind`, read up to its "vorbis".
+header := proc(packets: *mut ogg.Reader, kind: u8) -> Result(SoundError, Bits) {
+    packet := (try packets.next())? orelse return .truncated;
     if packet.len < 7 or packet[0]* != kind or !packet[1..7].eq("vorbis"&) {
         return .{ .corrupt = "a Vorbis header missing where it should be"& };
     }
@@ -985,23 +985,27 @@ slope := proc(s: Allocator, n: usize) -> Result(SoundError, *mut []f32) {
     return w;
 };
 
-// The frames decoded so far, interleaved, in memory allocated with `a`.
-Out := struct {
-    samples: *mut []f32,
-    used: usize,
-    limit: usize,                   // the most samples (from the stream's length)
+// A packet's block size, 0 if it isn't an audio packet.
+Decoder.size_of := proc(this: *Self, data: *[]u8) -> usize {
+    bits := Bits{ .bytes = data };
+    b := bits mut&;
+    if b.flag() { return 0 }
+    number := usize.from(b.read(this*.mode_bits));
+    if b*.ended or number >= this*.modes.len { return 0 }
+    return this*.sizes[1] if this*.modes[number]*.long else this*.sizes[0];
 };
 
-// One audio packet: its frames onto `out`.
-Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out) -> Result(SoundError) {
+// One audio packet: its frames into `out`, interleaved, and how many. (None
+// for the first: a block's sound is whole once the next is added to it.)
+Decoder.packet := proc(this: *mut Self, data: *[]u8, out: *mut []f32) -> usize {
     bits := Bits{ .bytes = data };
     b := bits mut&;
     if b.flag() {
-        return .ok;                     // not an audio packet: skipped
+        return 0;                       // not an audio packet: skipped
     }
     number := usize.from(b.read(this*.mode_bits));
     if b*.ended or number >= this*.modes.len {
-        return .ok;
+        return 0;
     }
     mode := this*.modes[number]*;
     long := mode.long;
@@ -1013,7 +1017,7 @@ Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out
         next_long = b.flag();
     }
     if b*.ended {
-        return .ok;
+        return 0;
     }
     mapping := this*.mappings[mode.mapping];
     channels := this*.channels;
@@ -1098,15 +1102,12 @@ Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out
         this.window(pcm, long, previous_long, next_long);
     }
     // the overlap with the last block: from its middle to this one's
+    frames: usize = 0;
     if this*.previous_size > 0 {
         p := this*.previous_size;
-        frames := p / 4 + n / 4;
-        try out.grow(a, frames * channels);
+        frames = p / 4 + n / 4;
         start := i64.from(n / 4) - i64.from(p / 4);
         for t: in 0..frames {
-            if out*.used >= out*.limit {
-                break;
-            }
             for c: in 0..channels {
                 v: f32 = 0.0;
                 at := p / 2 + t;
@@ -1117,8 +1118,7 @@ Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out
                 if here >= 0 {
                     v += this*.pcm[c * this*.sizes[1] + usize.from(u64.bitcast(here))]*;
                 }
-                out*.samples[out*.used]* = v;
-                out*.used += 1;
+                out[t * channels + c]* = v;
             }
         }
     }
@@ -1126,7 +1126,7 @@ Decoder.packet := proc(this: *mut Self, a: Allocator, data: *[]u8, out: *mut Out
     this*.previous = this*.pcm;
     this*.pcm = swap;
     this*.previous_size = n;
-    return .ok;
+    return frames;
 };
 
 // Vorbis's window over a block of `n` = pcm.len: a long block's sides
@@ -1265,51 +1265,104 @@ Decoder.partitions := proc(this: *mut Self, r: *Residue, b: *mut Bits, vectors: 
     }
 };
 
-Out.grow := proc(this: *mut Self, a: Allocator, more: usize) -> Result(SoundError) {
-    need := this*.used + more;
-    if need <= this*.samples.len {
-        return .ok;
-    }
-    size := math.max(need, this*.samples.len * 2);
-    if u64.from(size) > types.MAX_SAMPLES {
-        return .too_large;
-    }
-    this*.samples = a.realloc(this*.samples, size).ok orelse return .out_of_memory;
-    return .ok;
+// Reads a whole Ogg Vorbis file; `drop` it with the same allocator.
+decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+    r := try open(a, bytes);
+    defer r mut&.drop();
+    return types.whole(Reader, a, r mut&);
 };
 
-// The whole stream.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+// An Ogg Vorbis file read a block at a time.
+Reader := struct {
+    rate: u32,
+    channels: u32,
+    frames: ?u64,                   // how many there are, if the file says
+    at: u64 = 0,                    // the place of the last block `next` gave
+    after: u64 = 0,                 // and of the one that follows
+    base: u64,                      // the file's own number of the first frame (0, but in a part of a recording)
+    packets: ogg.Reader,
+    start: ogg.Reader,              // the same, before the first audio packet
+    decoder: Decoder,
+    pcm: *mut []f32,                // a block's frames
+    arena: std.heap.ArenaAllocator,
+};
+
+// Opens the file `bytes`, which must stay as long as the reader does; all
+// the memory reading it takes is allocated here.
+open := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
     arena := std.heap.ArenaAllocator.new(a);
-    defer arena mut&.drop();
-    s := arena mut&.allocator();
-    stream := try ogg.packets(s, bytes);
-    d := try Decoder.new(s, stream.packets);
-    // the stream's length, if its last page says it
-    limit := usize.max;
-    first := 4096;
-    if stream.last_granule >= 0 and u64.bitcast(stream.last_granule) * u64.from(d.channels) <= types.MAX_SAMPLES {
-        limit = usize.from(u64.bitcast(stream.last_granule)) * d.channels;
-        first = math.max(limit, 1);
-    }
-    out := Out{ .samples = a.alloc(f32, first).ok orelse return .out_of_memory, .used = 0, .limit = limit };
-    for packet: in stream.packets[3..] {
-        switch d mut&.packet(a, packet*, out mut&) {
-            .ok do { }
-            .err => e: do {
-                a.free(out.samples);
-                return .{ .err = e };
-            }
+    r := open_in(arena mut&, bytes);
+    if r == .err { arena mut&.drop() }
+    return r;
+};
+
+open_in := proc(arena: *mut std.heap.ArenaAllocator, bytes: *[]u8) -> Result(SoundError, Reader) {
+    s := arena.allocator();
+    packets := try ogg.open(s, bytes);
+    d := try Decoder.new(s, packets mut&);
+    // the first page's position is that of its last frame
+    base: u64 = 0;
+    ahead := packets;
+    previous: usize = 0;
+    count: u64 = 0;
+    while true {
+        packet := (ahead mut&.next().ok orelse break)? orelse break;
+        n := d&.size_of(packet);
+        if n > 0 and previous > 0 { count += u64.from(previous / 4 + n / 4) }
+        if n > 0 { previous = n }
+        if ahead.granule? => granule: {
+            if granule > 0 { base = u64.bitcast(granule) - math.min(u64.bitcast(granule), count) }
+            break;
         }
     }
-    // (exactly its length: what frees it gives that length back)
-    switch a.realloc(out.samples, out.used) {
-        .ok => samples: do { return Sound{ .rate = d.rate, .channels = u32.truncate(d.channels), .samples = samples } }
-        .err do {
-            a.free(out.samples);
-            return .out_of_memory;
+    frames: ?u64 = null;
+    if packets.last >= 0 { frames = u64.bitcast(packets.last) - math.min(u64.bitcast(packets.last), base) }
+    pcm := try floats(s, d.sizes[1] / 2 * d.channels);
+    return Reader{
+        .rate = d.rate, .channels = u32.truncate(d.channels), .frames = frames, .base = base,
+        .packets = packets, .start = packets, .decoder = d, .pcm = pcm, .arena = arena*,
+    };
+};
+
+// Frees what `open` allocated.
+Reader.drop := proc(this: *mut Self) {
+    this*.arena mut&.drop();
+    this* = undefined;
+};
+
+// The next block's samples, interleaved, from -1 to 1, until the next call;
+// none at the end.
+Reader.next := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
+    this*.at = this*.after;
+    while true {
+        if this*.frames? => all: and this*.after >= all { break }
+        packet := (try this*.packets mut&.next())? orelse break;
+        n := u64.from(this*.decoder mut&.packet(packet, this*.pcm));
+        if this*.frames? => all: { n = math.min(n, all - this*.after) }
+        if n > 0 {
+            this*.after += n;
+            return this*.pcm[0..usize.from(n) * usize.from(this*.channels)];
         }
     }
+    return this*.pcm[0..0];
+};
+
+// Goes to a block that starts at the frame `to` or before it: `next` gives
+// it, and says in `at` where it is. The page before it is decoded for the
+// half of its last block that the next one overlaps.
+Reader.seek := proc(this: *mut Self, to: u64) -> Result(SoundError) {
+    this*.packets = this*.start;
+    this*.decoder.previous_size = 0;
+    this*.after = 0;
+    place := this*.start&.before(i64.from(math.min(math.min(to, 1 << 62) + this*.base, (1 << 63) - 1)))? orelse return .ok;
+    if u64.bitcast(place.granule) < this*.base { return .ok }
+    try this*.packets mut&.go(place);
+    for _ in 0..place.packets {
+        packet := (try this*.packets mut&.next())? orelse return .ok;
+        _ = this*.decoder mut&.packet(packet, this*.pcm);
+    }
+    this*.after = u64.bitcast(place.granule) - this*.base;
+    return .ok;
 };
 
 // Floor 1's levels: 256 steps of about 0.5 dB, from -140 dB to 0 (the
