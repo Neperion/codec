@@ -1,0 +1,109 @@
+// What the formats with animations (gif.nox, webp.nox) share: a frame, all
+// of them, and the area one changes.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+
+export {
+    Area,
+    Frame,
+    Animation,
+    CLEAR,
+    clear,
+    collect,
+    only_first,
+}
+
+Image := types.Image;
+Rgba := types.Rgba;
+ImageError := types.ImageError;
+Limits := types.Limits;
+Allocator := std.mem.Allocator;
+
+CLEAR := Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
+// A part of a picture, from its left and upper edge.
+Area := struct { x: u32 = 0, y: u32 = 0, width: u32 = 0, height: u32 = 0 };
+
+// The smallest area that holds both.
+Area.and_also := proc(self: Self, other: Self) -> Self {
+    if self.width == 0 or self.height == 0 { return other }
+    if other.width == 0 or other.height == 0 { return self }
+    x := std.math.min(self.x, other.x);
+    y := std.math.min(self.y, other.y);
+    right := std.math.max(self.x + self.width, other.x + other.width);
+    bottom := std.math.max(self.y + self.height, other.y + other.height);
+    return .{ .x = x, .y = y, .width = right - x, .height = bottom - y };
+};
+
+// The part of it that a picture of this size has.
+Area.within := proc(self: Self, width: u32, height: u32) -> Self {
+    x := std.math.min(self.x, width);
+    y := std.math.min(self.y, height);
+    return .{ .x = x, .y = y, .width = std.math.min(self.width, width - x), .height = std.math.min(self.height, height - y) };
+};
+
+// A frame: the whole picture as it shows, for `delay` seconds. Only the
+// pixels in `changed` may differ from the frame before (for the first, all).
+Frame := struct {
+    image: Image,
+    delay: f32,
+    changed: Area,
+};
+
+// Every frame of a file, each a picture of its own. `drop` it with the same
+// allocator.
+Animation := struct {
+    width: u32,
+    height: u32,
+    frames: *mut []Frame,
+    loops: u32,                     // times it plays (0: forever)
+};
+
+// Frees every frame, with the allocator they came from.
+Animation.drop := proc(this: *mut Self, a: Allocator) {
+    for f: in this*.frames { f*.image mut&.drop(a) }
+    a.free(this*.frames);
+    this* = undefined;
+};
+
+// Makes an area of `image` see-through.
+clear := proc(image: *mut Image, area: Area) {
+    width := usize.from(image*.width);
+    for y: in area.y..area.y + area.height {
+        start := usize.from(y) * width + usize.from(area.x);
+        for p: in image*.pixels[start..start + usize.from(area.width)] { p* = CLEAR }
+    }
+};
+
+with D: type {
+    // The frames that `d` (a format's Decoder) still gives, each copied.
+    collect := proc(a: Allocator, d: *mut D, limits: Limits) -> Result(ImageError, Animation) {
+        list := std.List(Frame){ };
+        @failed defer {
+            for f: in list.elems { f*.image mut&.drop(a) }
+            list mut&.drop(a);
+        }
+        made: u64 = 0;
+        while (try d.next())? => frame: {
+            made += u64.from(frame.image.pixels.len);
+            if !limits.allow(made) { return .too_large }
+            copy := try Image.new(a, frame.image.width, frame.image.height, limits);
+            std.mem.copy(copy.pixels, frame.image.pixels);
+            if !list mut&.append(a, .{ .image = copy, .delay = frame.delay, .changed = frame.changed }).ok {
+                copy mut&.drop(a);
+                return .out_of_memory;
+            }
+        }
+        frames := list mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+        break @failed;
+        return Animation{ .width = d*.width, .height = d*.height, .frames = frames, .loops = d*.loops };
+    };
+
+    // The first frame that `d` gives, taken from it.
+    only_first := proc(d: *mut D) -> Result(ImageError, Image) {
+        frame := (try d.next())? orelse return .{ .corrupt = "an animation with no frames"& };
+        d*.canvas.pixels = std.mem.empty(Rgba);
+        return frame.image;
+    };
+}

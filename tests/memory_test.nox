@@ -81,6 +81,22 @@ runs_out := proc(name: *str, make: compl, bytes: *[]u8) -> Result(Error) {
     return expect(n > 0);
 };
 
+// The frames of a file one at a time, all seen.
+every_frame := proc(a: Allocator, bytes: *[]u8) -> Result(image.ImageError, Seen) {
+    anim := try image.frames(a, bytes);
+    @failed defer anim mut&.drop();
+    while (try anim mut&.next())? => _ { }
+    break @failed;
+    return Seen{ .anim = anim };
+};
+
+Seen := struct { anim: image.Frames };
+
+Seen.drop := proc(this: *mut Self, a: Allocator) {
+    _ = a;
+    this*.anim mut&.drop();
+};
+
 test_pictures_run_out := proc() -> Result(Error) {
     try runs_out("png"&, image.png.decode, file("images/alpha.png"));
     try runs_out("png interlaced"&, image.png.decode, file("images/alpha_interlaced.png"));
@@ -93,6 +109,9 @@ test_pictures_run_out := proc() -> Result(Error) {
     try runs_out("webp lossless"&, image.webp.decode, file("images/small_lossless.webp"));
     try runs_out("webp frames"&, image.webp.decode_frames, file("images/anim_lossy.webp"));
     try runs_out("webp lossless frames"&, image.webp.decode_frames, file("images/anim_lossless.webp"));
+    for bytes: in [file("images/anim.gif"), file("images/anim_lossless.webp"), file("images/alpha_lossy.webp"), file("images/small.png")] {
+        try runs_out("frames one at a time"&, every_frame, bytes);
+    }
     try runs_out("qoi"&, image.qoi.decode, file("images/small.qoi"));
     try runs_out("bmp"&, image.bmp.decode, file("images/small.bmp"));
     try runs_out("tga"&, image.tga.decode, file("images/small.tga"));
@@ -316,6 +335,30 @@ test_gif_bomb := proc() -> Result(Error) {
     try out mut&.resize(a, 0);
     try out mut&.extend(a, "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\xff\xff\xff\xff\x00\x02\x02\x44\x01\x00\x3b"&);
     return refused("a frame of 4 gigabytes"&, image.gif.decode, out.elems, .{ }, TOO_LARGE&, 4096);
+};
+
+// One at a time they take one picture's memory, however many there are.
+test_frames_memory := proc() -> Result(Error) {
+    out: std.List(u8) = .{ };
+    defer out mut&.drop(std.testing.allocator);
+    try out mut&.extend(std.testing.allocator, "GIF89a\x00\x02\x00\x02\x80\x00\x00\x00\x00\x00\xff\xff\xff"&);
+    for _ in 0..1000 { try out mut&.extend(std.testing.allocator, "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00"&) }
+    for bytes: in [out.elems[..], file("images/anim_lossy.webp")], most: usize in [1_120_000, 60_000], count: usize in [1000, 4] {
+        meter: Meter = .{ };
+        anim := image.frames(meter mut&.allocator(), bytes).ok orelse return .{ .test = .failed };
+        n: usize = 0;
+        for _ in 0..2 {
+            while (anim mut&.next().ok orelse return .{ .test = .failed })? => _ { n += 1 }
+            anim mut&.rewind();
+        }
+        anim mut&.drop();
+        try expect(n == 2 * count and meter.now == 0);
+        if meter.peak > most {
+            println(f"{count} frames: {meter.peak} bytes of memory");
+            return .{ .test = .failed };
+        }
+    }
+    return .ok;
 };
 
 test_webp_bomb := proc() -> Result(Error) {

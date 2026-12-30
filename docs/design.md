@@ -37,6 +37,15 @@ only `encode` can look at every pixel first. *Shown by* `tests/memory_test.nox`:
 the same file however many rows come at a time, and the same memory for one row
 as for two thousand.
 
+**An animation is one picture that changes.** `image.frames` gives each frame
+as the whole picture to show, so nobody has to know how GIF and WebP clear and
+blend, which is where players differ from browsers. The frames share one
+picture's memory: all of them at once take a gigabyte for ten seconds of a
+screen, and that is only there for who asks for it (`decode_frames`). Each
+says which part it changes, so that the rest needn't go to the GPU again.
+*Shown by* `tests/frames_test.nox`, and the memory for a thousand frames in
+`tests/memory_test.nox`.
+
 ## Files that lie
 
 **A damaged file gives what could be read, then an error.** It never panics
@@ -83,8 +92,7 @@ still sold (H.264, HEVC, AAC) will come from the operating system only.
 ## Not there yet
 
 - JPEG and PNG are read by rows, and PNG is written so; the other picture
-  formats are read and written whole, and an animation's frames are all made
-  at once.
+  formats are read and written whole.
 - The file itself is in memory while it is read.
 - 16-bit PNGs come out as 8 bits, and colour profiles are not read.
 - JPEG takes about twice libjpeg-turbo's time.

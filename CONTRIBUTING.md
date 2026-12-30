@@ -31,6 +31,7 @@ With `nox` on the `PATH`, from this folder:
 nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
+nox test tests/frames_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox
 nox run ../nox/tools/library.nox          # comments, format, warnings (with a checkout of Nox beside)
