@@ -327,3 +327,86 @@ test_webp_bomb := proc() -> Result(Error) {
     try refused("a WebP's frames"&, image.webp.decode_frames, bytes, .{ .max_pixels = 1 << 20 }, TOO_LARGE&, 9 << 20);
     return refused("a WebP's first frame"&, image.webp.decode, bytes, .{ .max_pixels = 1 << 20 }, FINE&, 9 << 20);
 };
+
+// Bits written from each byte's lowest one, as Vorbis has them.
+Bits := struct { out: std.List(u8) = .{ }, free: u32 = 0 };
+
+Bits.put := proc(this: *mut Self, a: Allocator, value: u64, count: u32) -> Result(std.mem.AllocError) {
+    for k: in 0..count {
+        if this*.free == 0 {
+            try this*.out mut&.append(a, 0);
+            this*.free = 8;
+        }
+        if (value >> u64.from(k)) & 1 == 1 { this*.out.elems[this*.out.elems.len - 1]* |= u8.truncate(u32.from(1) << (8 - this*.free)) }
+        this*.free -= 1;
+    }
+    return .ok;
+};
+
+// An Ogg page that holds one packet, shorter than 255 * 255 bytes.
+page := proc(out: *mut std.List(u8), a: Allocator, number: u8, packet: *[]u8) -> Result(std.mem.AllocError) {
+    start := out*.elems.len;
+    try out.extend(a, "OggS\x00"&);
+    try out.append(a, 2 if number == 0 else 0);
+    for _ in 0..8 { try out.append(a, 0) }
+    try out.extend(a, [1, 0, 0, 0, number, 0, 0, 0, 0, 0, 0, 0]&);
+    try out.append(a, u8.from(packet.len / 255 + 1));
+    for _ in 0..packet.len / 255 { try out.append(a, 255) }
+    try out.append(a, u8.truncate(packet.len % 255));
+    try out.extend(a, packet);
+    crc: u32 = 0;
+    for b: in out*.elems[start..] {
+        crc ^= u32.from(b*) << 24;
+        for _ in 0..8 { crc = crc << 1 ^ (0x04c1_1db7 if crc >> 31 != 0 else 0) }
+    }
+    crc.write(out*.elems[start + 22..start + 26], .little);
+    return .ok;
+};
+
+// A Vorbis file whose 256 codebooks each have 1024 entries of 65535 numbers,
+// in 30 bytes.
+test_vorbis_bomb := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out: std.List(u8) = .{ };
+    defer out mut&.drop(a);
+    first := Bits{ };
+    defer first.out mut&.drop(a);
+    try first.out mut&.extend(a, "\x01vorbis"&);
+    try first mut&.put(a, 0, 32);
+    try first mut&.put(a, 1, 8);
+    try first mut&.put(a, 48000, 32);
+    for _ in 0..3 { try first mut&.put(a, 0, 32) }
+    try first mut&.put(a, 0xb8, 8);         // blocks of 256 and 2048
+    try first mut&.put(a, 1, 1);
+    try page(out mut&, a, 0, first.out.elems);
+    try page(out mut&, a, 1, "\x03vorbis\x00\x00\x00\x00\x00\x00\x00\x00\x01"&);
+    setup := Bits{ };
+    defer setup.out mut&.drop(a);
+    try setup.out mut&.extend(a, "\x05vorbis"&);
+    try setup mut&.put(a, 255, 8);
+    for _ in 0..256 {
+        try setup mut&.put(a, 0x56_4342, 24);
+        try setup mut&.put(a, 65535, 16);
+        try setup mut&.put(a, 1024, 24);
+        try setup mut&.put(a, 1, 1);        // the lengths in order:
+        try setup mut&.put(a, 9, 5);        // 10 bits,
+        try setup mut&.put(a, 1024, 11);    // for all of them
+        try setup mut&.put(a, 1, 4);        // the numbers from a grid of one
+        try setup mut&.put(a, 0, 64);
+        try setup mut&.put(a, 0, 4);
+        try setup mut&.put(a, 0, 1);
+        try setup mut&.put(a, 0, 1);
+    }
+    try page(out mut&, a, 2, setup.out.elems);
+    meter := Meter{ };
+    switch sound.decode(meter mut&.allocator(), out.elems) {
+        .ok do { return .{ .test = .failed } }
+        .err => e: do {
+            if !e.describe().starts_with("Vorbis codebooks larger"&) or meter.peak > 1 << 20 {
+                println(f"{e.describe()}, {meter.peak} bytes of memory");
+                return .{ .test = .failed };
+            }
+        }
+    }
+    return .ok;
+};
