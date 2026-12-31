@@ -147,8 +147,8 @@ call with an allocator its thread may use.
   upsampled as libwebp's "fancy" upsampler), opacity beside lossy
   pictures (plain or lossless, with its filters), animations composed as
   libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
-  1080p picture in about 40 ms (-O fast). VP8's tables come from libwebp
-  (`image/LICENSE-libwebp`).
+  1080p photo in about 16 ms, a lossless one in 57 (-O fast; libwebp 14 and
+  50). VP8's tables come from libwebp (`image/LICENSE-libwebp`).
 - TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
   not, any corner first; written run-length coded with a TGA 2 footer.
   Opacity is what the file says, 0 all over too; 32-bit files whose
@@ -164,8 +164,8 @@ call with an allocator its thread may use.
   upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
   inverted ones too), turned upright by its EXIF orientation. Within 3
   levels of libjpeg's output (Pillow's), at the smaller sizes too, a
-  12-megapixel photo in about 0.1 s (-O fast), or 0.04 s for one an eighth
-  as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
+  12-megapixel photo in about 0.06 s (-O fast), a progressive one in 0.13,
+  as libjpeg-turbo takes, or 0.03 s for one an eighth as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
   A file cut short gives what there is of its picture, as libjpeg does
   (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
   refuses it with `.truncated`.

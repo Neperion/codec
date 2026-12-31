@@ -95,4 +95,3 @@ still sold (H.264, HEVC, AAC) will come from the operating system only.
   formats are read and written whole.
 - The file itself is in memory while it is read.
 - 16-bit PNGs come out as 8 bits, and colour profiles are not read.
-- JPEG takes about twice libjpeg-turbo's time.

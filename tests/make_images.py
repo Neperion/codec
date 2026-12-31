@@ -74,7 +74,7 @@ for name, pic in [("photo", photo), ("alpha", alpha), ("small", small)]:
 # JPEG (Pillow's libjpeg reads them for the expected pixels: other
 # decoders round a little differently, so image_test allows 3 levels)
 from PIL import ImageOps
-import io, shutil
+import io, shutil, tempfile
 def save_jpeg(name, pic, **kw):
     path = os.path.join(here, name + ".jpg")
     pic.save(path, **kw)
@@ -106,8 +106,11 @@ def strip_tables(src, name):
     open(path + ".rgba", "wb").write(open(src + ".rgba", "rb").read())
 strip_tables(os.path.join(here, "photo_420.jpg"), "photo_mjpeg")
 if shutil.which("jpegtran"):
-    # restart markers (libjpeg-turbo's jpegtran)
-    for name, args in [("restarts", ["-restart", "1"]), ("restarts_progressive", ["-restart", "2B", "-progressive"])]:
+    # restart markers, and a scan for each component (libjpeg-turbo's jpegtran)
+    scans = tempfile.NamedTemporaryFile("w")
+    scans.write("0;\n1;\n2;\n")
+    scans.flush()
+    for name, args in [("restarts", ["-restart", "1"]), ("restarts_progressive", ["-restart", "2B", "-progressive"]), ("scans", ["-scans", scans.name])]:
         path = os.path.join(here, name + ".jpg")
         with open(path, "wb") as out:
             subprocess.run(["jpegtran", *args, os.path.join(here, "photo_420.jpg")], stdout=out, check=True)
