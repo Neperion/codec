@@ -101,6 +101,7 @@ test_jpeg := proc() -> Result(Error) {
         file("images/photo_420.jpg"),
         file("images/photo_420_progressive.jpg"),
         file("images/restarts.jpg"),
+        file("images/scans.jpg"),
         file("images/restarts_progressive.jpg"),
         file("images/cmyk.jpg"),
         file("images/rotated.jpg"),
@@ -113,6 +114,7 @@ test_jpeg_whole := proc() -> Result(Error) {
         file("images/photo_422.jpg"),
         file("images/photo_444_progressive.jpg"),
         file("images/restarts.jpg"),
+        file("images/scans.jpg"),
     ]&);
 };
 
@@ -399,6 +401,7 @@ test_jpeg_rows := proc() -> Result(Error) {
         file("images/photo_422.jpg"),
         file("images/photo_444_progressive.jpg"),
         file("images/restarts.jpg"),
+        file("images/scans.jpg"),
         file("images/restarts_progressive.jpg"),
         file("images/cmyk.jpg"),
         file("images/cut_end.jpg"),

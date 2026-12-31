@@ -233,6 +233,7 @@ Component := struct {
     blocks_wide: usize = 0,         // blocks across, padded to whole MCUs
     blocks_high: usize = 0,
     coefs: *mut []i16 = std.mem.empty(i16),    // of a picture that comes in several scans: 64 a block, in natural order, not yet dequantized
+    there: *mut []u64 = std.mem.empty(u64),    // and which of a block's aren't 0, a bit each in zigzag order: most are, and need no look
     dc: i32 = 0,                    // the DC prediction
     size: usize = 8,                // samples a block is made into, across and down
     band: *mut []u8 = std.mem.empty(u8),       // the samples of the last two rows of MCUs, blocks_wide * size across
@@ -312,6 +313,7 @@ STANDARD_TABLES: [416]u8 = [
 Decoder.drop := proc(this: *mut Self) {
     for c: in this*.comps mut&[0..this*.count] {
         if c*.coefs.len > 0 { this*.a.free(c*.coefs) }
+        if c*.there.len > 0 { this*.a.free(c*.there) }
         if c*.band.len > 0 { this*.a.free(c*.band) }
     }
     if this*.lines.len > 0 { this*.a.free(this*.lines) }
@@ -648,6 +650,8 @@ Decoder.keep := proc(this: *mut Self, scan: Scan) -> Result(ImageError) {
         if c*.coefs.len == 0 {
             c*.coefs = this*.a.alloc(i16, c*.blocks_wide * c*.blocks_high * 64).ok orelse return .out_of_memory;
             std.mem.set(c*.coefs, 0);
+            c*.there = this*.a.alloc(u64, c*.blocks_wide * c*.blocks_high).ok orelse return .out_of_memory;
+            std.mem.set(c*.there, 0);
         }
     }
     for my: in 0..scan.tall { try this.scan_row(scan&, my) }
@@ -697,15 +701,20 @@ Decoder.block := proc(this: *mut Self, scan: *Scan, c: *mut Component, bx: usize
         return;
     }
     if lost or bx >= c*.blocks_wide or row >= c*.blocks_high { return }
-    base := (row * c*.blocks_wide + bx) * 64;
-    co := c*.coefs[base..base + 64];
+    n := row * c*.blocks_wide + bx;
+    co := c*.coefs[n * 64..][..64];
+    there := c*.there[n];
     if !this*.progressive {
         whole: Block = .{ };
         this.whole_block(c, whole mut&, ONES&);
-        for v: in whole.items, k: usize in 0.. { co[k]* = i16.truncate(v) }
+        for v: in whole.items, k: usize in 0.. { co[k]* = v }
+        there* = 0;
+        for k: in 0..64 {
+            if co[usize.from(ZIGZAG[k])]* != 0 { there* |= u64.from(1) << u64.from(k) }
+        }
         return;
     }
-    this.part(scan, c, co);
+    this.part(scan, c, co, there);
 };
 
 ONES: [64]u16 = [1].repeat(64);
@@ -739,8 +748,8 @@ Decoder.whole_block := proc(this: *mut Self, c: *mut Component, out: *mut Block,
 };
 
 // The coefficients, or bits of them, that a progressive picture's scan has
-// of a block.
-Decoder.part := proc(this: *mut Self, scan: *Scan, c: *mut Component, co: *mut []i16) {
+// of a block. `there` says which of them aren't 0.
+Decoder.part := proc(this: *mut Self, scan: *Scan, c: *mut Component, co: *mut []i16, there: *mut u64) {
     bits := this*.bits mut&;
     start := scan*.start;
     end := scan*.end;
@@ -755,6 +764,7 @@ Decoder.part := proc(this: *mut Self, scan: *Scan, c: *mut Component, co: *mut [
         } else if bits.bit() {
             co[0]* = co[0]* | i16.from(i32.from(1) << i32.from(low));
         }
+        there* |= 1;
         return;
     }
     ac := this*.ac[c*.ac_table]&;
@@ -784,55 +794,59 @@ Decoder.part := proc(this: *mut Self, scan: *Scan, c: *mut Component, co: *mut [
                 return;
             }
             co[usize.from(ZIGZAG[k])]* = i16.from(std.math.clamp(bits.signed(s) << i32.from(low), -32768, 32767));
+            there* |= u64.from(1) << u64.from(k);
             k += 1;
         }
         return;
     }
     // AC, one more bit of the coefficients already there, and new ones of ±1
     bit := i16.from(i32.from(1) << i32.from(low));
+    k := start;
     if this*.eob_run > 0 {
         this*.eob_run -= 1;
-        for k: in start..end + 1 {
-            p := co[usize.from(ZIGZAG[k])];
-            if p* != 0 and bits.bit() and p* & bit == 0 {
-                p* = sharpen(p*, bit);
-            }
-        }
+        this.refine(co, there*, k, end + 1, bit);
         return;
     }
-    k := start;
     while k <= end {
         rs := bits.decode(ac);
-        r := u32.from(rs >> 4);
-        s := u32.from(rs & 15);
-        value: i16 = 0;
-        if s == 0 {
-            if r < 15 {
-                this*.eob_run = (u32.from(1) << r) - 1;
-                if r > 0 { this*.eob_run += bits.bits(r) }
-                r = 64;                 // the rest of the block: refined only
-            }
-        } else {
-            if s != 1 {
-                bits*.ok = false;
-                return;
-            }
-            value = bit if bits.bit() else -bit;
+        r := usize.from(rs >> 4);
+        s := rs & 15;
+        if s == 0 and r < 15 {
+            // the rest of the block: refined only
+            this*.eob_run = (u32.from(1) << u32.from(r)) - 1;
+            if r > 0 { this*.eob_run += bits.bits(u32.from(r)) }
+            this.refine(co, there*, k, end + 1, bit);
+            return;
         }
-        while k <= end {
-            p := co[usize.from(ZIGZAG[k])];
-            k += 1;
-            if p* != 0 {
-                if bits.bit() and p* & bit == 0 { p* = sharpen(p*, bit) }
-            } else {
-                if r == 0 {
-                    p* = value;
-                    break;
-                }
-                r -= 1;
-            }
+        if s > 1 {
+            bits*.ok = false;
+            return;
+        }
+        value := bit if s == 1 and bits.bit() else -bit;
+        // past r zeros to the next one, which is the new one's place
+        zeros := ~there* >> u64.from(k);
+        for _ in 0..r { zeros &= u64.wrapping.sub(zeros, 1) }
+        at := k + usize.from(std.math.ctz(zeros)) if zeros != 0 else 64;
+        this.refine(co, there*, k, std.math.min(at, end + 1), bit);
+        if s == 1 and at <= end {
+            co[usize.from(ZIGZAG[at])]* = value;
+            there* |= u64.from(1) << u64.from(at);
         }
         if !bits*.ok { return }
+        k = at + 1;
+    }
+};
+
+// One more bit for each coefficient that is there, from the k-th to before
+// `end`.
+Decoder.refine := proc.inline(this: *mut Self, co: *mut []i16, there: u64, k: usize, end: usize, bit: i16) {
+    left := there >> u64.from(k) << u64.from(k) if k < 64 else 0;
+    while left != 0 {
+        at := usize.from(std.math.ctz(left));
+        if at >= end { return }
+        left &= left - 1;
+        p := co[usize.from(ZIGZAG[at])];
+        if this*.bits mut&.bit() and p* & bit == 0 { p* = sharpen(p*, bit) }
     }
 };
 
@@ -890,12 +904,15 @@ Decoder.next_band := proc(this: *mut Self) -> Result(ImageError) {
             q := this*.quant[c*.quant]&;
             for row: in my * usize.from(c*.v)..(my + 1) * usize.from(c*.v) {
                 for bx: in 0..c*.blocks_wide {
-                    base := (row * c*.blocks_wide + bx) * 64;
+                    n := row * c*.blocks_wide + bx;
                     block: Block = .{ };
-                    kept := c*.coefs[base..base + 64];
-                    for k: in 0..64 {
+                    kept := c*.coefs[n * 64..][..64];
+                    left := c*.there[n]*;
+                    while left != 0 {
+                        k := usize.from(std.math.ctz(left));
+                        left &= left - 1;
                         i := usize.from(ZIGZAG[k]);
-                        if kept[i]* != 0 { block mut&.put(k, i32.from(kept[i]*) * i32.from(q*[i])) }
+                        block mut&.put(k, i32.from(kept[i]*) * i32.from(q*[i]));
                     }
                     this.samples(c, block&, bx, row);
                 }
@@ -908,17 +925,21 @@ Decoder.next_band := proc(this: *mut Self) -> Result(ImageError) {
 
 // A block's coefficients, dequantized, in natural order.
 Block := struct {
-    items: [64]i32 = [0].repeat(64),
+    items: [64]i16 = [0].repeat(64),
     last: usize = 0,                // the last one that isn't 0, in zigzag order
     sum: i64 = 0,                   // all of them without their signs
 };
 
 // One more coefficient: the k-th in zigzag order.
 Block.put := proc.inline(this: *mut Self, k: usize, v: i32) {
-    this*.items[usize.from(ZIGZAG[k])] = v;
+    this*.items[usize.from(ZIGZAG[k])] = i16.truncate(std.math.clamp(v, -32768, 32767));
     this*.last = k;
     this*.sum += std.math.abs(i64.from(v));
 };
+
+// The largest sum of a block's coefficients whose transform has 16 bits after
+// the columns: they grow by 4 * sqrt(2) * cos(pi / 16) at most.
+MOST := 5900;
 
 // A block as samples, in its place in the component's band.
 Decoder.samples := proc(this: *mut Self, c: *mut Component, block: *Block, bx: usize, row: usize) {
@@ -932,8 +953,8 @@ Decoder.samples := proc(this: *mut Self, c: *mut Component, block: *Block, bx: u
         for y: in 0..c*.size { std.mem.set(out[y * stride..y * stride + c*.size], v) }
         return;
     }
-    if block*.sum > 8191 {
-        // only a picture made to be odd: 128 levels either way sum up to 8192
+    if block*.sum > MOST {
+        // noise, as strong as it can be (128 levels either way sum up to 8192)
         idct_large(co, out, stride, c*.size);
         return;
     }
@@ -946,30 +967,46 @@ Decoder.samples := proc(this: *mut Self, c: *mut Component, block: *Block, bx: u
     }
 };
 
-// The inverse DCT (libjpeg's slow-but-accurate integer one, as
-// stb_image writes it): eight columns at once, then eight rows. An i32
-// holds what a `Block.sum` up to 8191 leads to.
-idct := proc(co: *[64]i32, out: *mut []u8, stride: usize) {
-    V := Vec(8, i32);
-    s: [8]V = undefined;
-    for r: in 0..8 { s[r] = V.from(co[r * 8..r * 8 + 8]) }
-    v := one_d(V, s);
-    t: [8]V = undefined;
+// Eight numbers of 16 bits, and of 32.
+V := Vec(8, i16);
+U := Vec(8, u16);
+I := Vec(8, i32);
+
+// The inverse DCT (libjpeg's slow-but-accurate integer one, as stb_image
+// writes it): eight columns at once, then eight rows. What a `Block.sum` up
+// to `MOST` leads to fits: 32 bits for the sums, 16 for what is between the
+// two and for each coefficient.
+idct := proc(co: *[64]i16, out: *mut []u8, stride: usize) {
+    s: [8]I = undefined;
+    for r: in 0..8 { s[r] = I.from(V.from(co[r * 8..r * 8 + 8])) }
+    v := one_d(I, s);
+    rows: [8]V = undefined;
+    for r: in 0..8 { rows[r] = V.from((v[r] + 512) >> 10) }
+    rows = turned(rows);
+    for i: in 0..8 { s[i] = I.from(rows[i]) }
+    v = one_d(I, s);
+    for i: in 0..8 { rows[i] = V.bitcast(sample(v[i])) }
+    rows = turned(rows);
+    for r: in 0..8 { Vec(8, u8).from(rows[r]).store(out[r * stride..][..8]) }
+};
+
+// Rows and columns exchanged.
+turned := proc.inline(rows: [8]V) -> [8]V {
+    out: [8]V = undefined;
     for r: in 0..8 {
-        for i: in 0..8 { t[i][r] = (v[r][i] + 512) >> 10 }
+        for i: in 0..8 { out[i][r] = rows[r][i] }
     }
-    v = one_d(V, t);
-    for i: in 0..8 {
-        w := (v[i] + 65536 + (128 << 17)) >> 17;
-        // from 0 to 255: all ones where it is too much, all zeros below
-        w = (w | ((V.splat(255) - w) >> 31)) & ~(w >> 31) & 255;
-        for r: in 0..8 { out[r * stride + i]* = u8.truncate(w[r]) }
-    }
+    return out;
+};
+
+// What the rows' transform gives, as samples.
+sample := proc.inline(v: I) -> U {
+    return level(V.from((v + 65536 + (128 << 17)) >> 17));
 };
 
 // The same for numbers of any size, one at a time; `size` smaller than 8
 // takes averages.
-idct_large := proc(co: *[64]i32, out: *mut []u8, stride: usize, size: usize) {
+idct_large := proc(co: *[64]i16, out: *mut []u8, stride: usize, size: usize) {
     t: [8][8]i64 = undefined;
     for i: in 0..8 {
         s: [8]i64 = undefined;
@@ -995,7 +1032,7 @@ idct_large := proc(co: *[64]i32, out: *mut []u8, stride: usize, size: usize) {
 };
 
 // One dimension of the IDCT, scaled by 4096 (results in order 0..7).
-one_d := proc(T: type, s: [8]T) -> [8]T {
+one_d := proc.inline(T: type, s: [8]T) -> [8]T {
     p2 := s[2];
     p3 := s[6];
     p1 := (p2 + p3) * 2217;                 // 0.5411961
@@ -1034,10 +1071,10 @@ one_d := proc(T: type, s: [8]T) -> [8]T {
 // A block as 4 x 4 samples, each the average of the 2 x 2 that the whole
 // transform would give (as libjpeg's own reduced one: the lowest
 // coefficients alone would ring around edges).
-idct_4 := proc(co: *[64]i32, out: *mut []u8, stride: usize) {
+idct_4 := proc(co: *[64]i16, out: *mut []u8, stride: usize) {
     V := Vec(8, i32);
     s: [8]V = undefined;
-    for r: in 0..8 { s[r] = V.from(co[r * 8..r * 8 + 8]) }
+    for r: in 0..8 { s[r] = V.from(Vec(8, i16).from(co[r * 8..r * 8 + 8])) }
     v := one_d_4(V, s);
     W := Vec(4, i32);
     t: [8]W = undefined;
@@ -1062,10 +1099,10 @@ one_d_4 := proc.inline(T: type, s: [8]T) -> [4]T {
 
 // `idct_4` for a block with nothing past its first ten coefficients, which
 // are all in the 4 x 4 lowest: most blocks of a photo.
-idct_4_low := proc(co: *[64]i32, out: *mut []u8, stride: usize) {
+idct_4_low := proc(co: *[64]i16, out: *mut []u8, stride: usize) {
     V := Vec(4, i32);
     s: [4]V = undefined;
-    for r: in 0..4 { s[r] = V.from(co[r * 8..r * 8 + 4]) }
+    for r: in 0..4 { s[r] = V.from(Vec(4, i16).from(co[r * 8..r * 8 + 4])) }
     v := one_d_4_low(s);
     t: [4]V = undefined;
     for r: in 0..4 {
@@ -1086,7 +1123,7 @@ one_d_4_low := proc.inline(s: [4]Vec(4, i32)) -> [4]Vec(4, i32) {
 };
 
 // And as 2 x 2, each the average of 4 x 4.
-idct_2 := proc(co: *[64]i32, out: *mut []u8, stride: usize) {
+idct_2 := proc(co: *[64]i16, out: *mut []u8, stride: usize) {
     // (each row's average, and how far its left half is from it)
     all: [8]i64 = undefined;
     left: [8]i64 = undefined;
@@ -1123,7 +1160,7 @@ Decoder.colours := proc(this: *mut Self, y: usize, out: *mut []Rgba) {
         return;
     }
     if n == 3 {
-        for l: in lines[0], cb: in lines[1], cr: in lines[2], p: in out { p* = ycc(l*, cb*, cr*) }
+        ycc_row(out, lines[0], lines[1], lines[2]);
         return;
     }
     // CMYK (Adobe's are stored inverted), YCCK: YCC to RGB first
@@ -1148,6 +1185,34 @@ blend := proc(c: u8, k: u32) -> u8 {
     return u8.truncate((t + (t >> 8)) >> 8);
 };
 
+// A row of JFIF's YCbCr as RGB, eight pixels at a time. The factors of `ycc`
+// that take more than 16 bits are parted: 91881 is 65536 + 26345, which is
+// one `v` and a smaller product.
+ycc_row := proc(out: *mut []Rgba, ys: *[]u8, us: *[]u8, vs: *[]u8) {
+    n := out.len;
+    x: usize = 0;
+    while x + 8 <= n {
+        y := V.from(Vec(8, u8).from(ys[x..x + 8]));
+        u := V.from(Vec(8, u8).from(us[x..x + 8])) - 128;
+        v := V.from(Vec(8, u8).from(vs[x..x + 8])) - 128;
+        r := level(y + v + V.from((I.from(v) * 26345 + 32768) >> 16));
+        g := level(y - v + V.from((I.from(v) * 18734 - I.from(u) * 22554 + 32768) >> 16));
+        b := level(y + u * 2 + V.from((32768 - I.from(u) * 14942) >> 16));
+        pixels := Vec(8, u32).from(r | g << 8) | Vec(8, u32).from(b | 0xff00) << 16;
+        pixels.store(([*mut]u32).from(out.ptr)[x..x + 8]);
+        x += 8;
+    }
+    while x < n {
+        out[x]* = ycc(ys[x]*, us[x]*, vs[x]*);
+        x += 1;
+    }
+};
+
+// What is below 0 and above 255 as those two.
+level := proc.inline(v: V) -> U {
+    return U.bitcast(std.math.vec.min(std.math.vec.max(v, V.splat(0)), V.splat(255)));
+};
+
 // JFIF's YCbCr to RGB (fixed point, 16 bits).
 ycc := proc.inline(y: u8, cb: u8, cr: u8) -> Rgba {
     l := i32.from(y);
@@ -1160,7 +1225,7 @@ ycc := proc.inline(y: u8, cb: u8, cr: u8) -> Rgba {
 };
 
 // The component's two rows that the picture's row `y` lies between, and how
-// far it is from the first to the second, in 1/256ths.
+// far it is from the first to the second, in 1/64ths.
 Decoder.between := proc(this: *Self, c: *Component, y: usize) -> (usize, usize, u32) {
     num := usize.from(c*.v) * c*.size;
     den := usize.from(this*.v_max) * this*.size;
@@ -1168,7 +1233,7 @@ Decoder.between := proc(this: *Self, c: *Component, y: usize) -> (usize, usize, 
     at := (2 * y + 1) * num * 128 / den;
     last := c*.blocks_high * c*.size - 1;
     if at < 128 { return (0, std.math.min(1, last), 0) }
-    return (std.math.min((at - 128) >> 8, last), std.math.min(((at - 128) >> 8) + 1, last), u32.truncate((at - 128) & 255));
+    return (std.math.min((at - 128) >> 8, last), std.math.min(((at - 128) >> 8) + 1, last), u32.truncate((at - 128 & 255) >> 2));
 };
 
 // A component's samples for picture row `y`, one a pixel, in `room` if they
@@ -1183,29 +1248,21 @@ Decoder.line := proc(this: *mut Self, c: *Component, y: usize, room: *mut []u8) 
     num := usize.from(c*.h) * c*.size;
     den := usize.from(this*.h_max) * this*.size;
     if num == den and wy == 0 { return r0[0..room.len] }
-    // the two rows, added up: 256 times a sample
+    // the two rows, added up: 64 times a sample
     sums := this*.sums[0..stride];
-    near := 256 - wy;
-    far := wy;
-    for p: in r0, q: in r1, s: in sums { s* = u16.truncate(u32.from(p*) * near + u32.from(q*) * far) }
+    mix(sums, r0, r1, wy);
     if num == den {
-        for s: in sums, o: in room { o* = u8.truncate((u32.from(s*) + 128) >> 8) }
+        for s: in sums, o: in room { o* = u8.truncate(s* + 32 >> 6) }
         return room;
     }
     if num * 2 == den {
         // each sample is two pixels, a quarter to either side of its centre
-        room[0]* = u8.truncate((u32.from(sums[0]*) + 128) >> 8);
+        room[0]* = u8.truncate(sums[0]* + 32 >> 6);
         n := (room.len - 1) / 2;
-        for k: in 0..n {
-            p := u32.from(sums[k]*);
-            q := u32.from(sums[k + 1]*);
-            room[2 * k + 1]* = u8.truncate((p * 3 + q + 512) >> 10);
-            room[2 * k + 2]* = u8.truncate((p + q * 3 + 512) >> 10);
-        }
+        doubled(room[1..][..2 * n], sums[..n + 1]);
         if room.len % 2 == 0 {
-            p := u32.from(sums[n]*);
-            q := u32.from(sums[std.math.min(n + 1, stride - 1)]*);
-            room[room.len - 1]* = u8.truncate((p * 3 + q + 512) >> 10);
+            next := sums[std.math.min(n + 1, stride - 1)]*;
+            room[room.len - 1]* = u8.truncate(sums[n]* * 3 + next + 128 >> 8);
         }
         return room;
     }
@@ -1218,9 +1275,49 @@ Decoder.line := proc(this: *mut Self, c: *Component, y: usize, room: *mut []u8) 
             wx = u32.truncate((at - 128) & 255);
         }
         x1 := std.math.min(x0 + 1, stride - 1);
-        room[x]* = u8.truncate((u32.from(sums[x0]*) * (256 - wx) + u32.from(sums[x1]*) * wx + 32768) >> 16);
+        room[x]* = u8.truncate((u32.from(sums[x0]*) * (256 - wx) + u32.from(sums[x1]*) * wx + 8192) >> 14);
     }
     return room;
+};
+
+// Two rows added up, the second one's part `far` of 64.
+mix := proc(out: *mut []u16, r0: *[]u8, r1: *[]u8, far: u32) {
+    n := out.len;
+    b := u16.from(far);
+    a := 64 - b;
+    x: usize = 0;
+    while x + 8 <= n {
+        p := U.from(Vec(8, u8).from(r0[x..x + 8]));
+        q := U.from(Vec(8, u8).from(r1[x..x + 8]));
+        (p * a + q * b).store(out[x..x + 8]);
+        x += 8;
+    }
+    while x < n {
+        out[x]* = u16.from(r0[x]*) * a + u16.from(r1[x]*) * b;
+        x += 1;
+    }
+};
+
+// The two pixels between each two samples (64 times one), three quarters of
+// the nearer one each: `out` takes two for each of `sums` but the last.
+doubled := proc(out: *mut []u8, sums: *[]u16) {
+    n := out.len / 2;
+    k: usize = 0;
+    while k + 8 <= n {
+        p := U.from(sums[k..k + 8]);
+        q := U.from(sums[k + 1..k + 9]);
+        first := p * 3 + q + 128 >> 8;
+        second := p + q * 3 + 128 & 0xff00;
+        Vec(16, u8).bitcast(first | second).store(out[2 * k..2 * k + 16]);
+        k += 8;
+    }
+    while k < n {
+        p := sums[k]*;
+        q := sums[k + 1]*;
+        out[2 * k]* = u8.truncate(p * 3 + q + 128 >> 8);
+        out[2 * k + 1]* = u8.truncate(p + q * 3 + 128 >> 8);
+        k += 1;
+    }
 };
 
 // EXIF's orientation tag (0x0112) in IFD0, 1 when not said.

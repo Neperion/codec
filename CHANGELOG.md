@@ -20,6 +20,8 @@ never does.
 - **Animations one frame at a time**: `image.frames(a, bytes)`, in the memory of
   one picture, with the part that each frame changes. GIFs are read three times
   as fast as before, lossy WebPs in 60 % of the time.
+- **JPEGs are read in two thirds of the time**, which is about what
+  libjpeg-turbo takes: a 12-megapixel photo in 60 ms, a progressive one in 130.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.

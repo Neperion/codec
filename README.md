@@ -164,8 +164,8 @@ call with an allocator its thread may use.
   upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
   inverted ones too), turned upright by its EXIF orientation. Within 3
   levels of libjpeg's output (Pillow's), at the smaller sizes too, a
-  12-megapixel photo in about 0.1 s (-O fast), or 0.04 s for one an eighth
-  as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
+  12-megapixel photo in about 0.06 s (-O fast), a progressive one in 0.13,
+  as libjpeg-turbo takes, or 0.03 s for one an eighth as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
   A file cut short gives what there is of its picture, as libjpeg does
   (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
   refuses it with `.truncated`.
