@@ -12,6 +12,7 @@ codec := import("../codec.nox");
 FILES := [
     "images/small.png"&,
     "images/pal.png"&,
+    "images/deep_interlaced.png"&,
     "images/photo_420.jpg"&,
     "images/still.gif"&,
     "images/small.qoi"&,

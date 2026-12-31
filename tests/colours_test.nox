@@ -1,0 +1,214 @@
+// Pictures whose files say that their colours aren't sRGB's: photos of
+// phones and cameras, screenshots, HDR. Against littleCMS, and the published
+// matrices and curves (tests/make_colours.py).
+//
+//     nox test tests/colours_test.nox          (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+Rgba := image.Rgba;
+Rgba16 := image.Rgba16;
+RgbaFloat := image.RgbaFloat;
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+apart := proc(a: u8, b: u8) -> i32 {
+    return std.math.abs(i32.from(a) - i32.from(b));
+};
+
+// The picture as 8 bits, each number at most `most` from `want`'s.
+is_near := proc(name: *str, bytes: *[]u8, want: *[]u8, most: i32) -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    try expect(pic.pixels.len * 4 == want.len);
+    far: i32 = 0;
+    for p: in pic.pixels, i: in 0.. {
+        now := std.math.max(std.math.max(apart(p*.r, want[i * 4]*), apart(p*.g, want[i * 4 + 1]*)), apart(p*.b, want[i * 4 + 2]*));
+        if now > most and far <= most {
+            println(f"{name}, pixel {i}: {p*.r} {p*.g} {p*.b}, not {want[i * 4]*} {want[i * 4 + 1]*} {want[i * 4 + 2]*}");
+        }
+        far = std.math.max(far, now);
+        try expect(p*.a == want[i * 4 + 3]*);
+    }
+    return expect(far <= most);
+};
+
+test_profiles := proc() -> Result(Error) {
+    try is_near("p3.jpg"&, file("images/colours_p3.jpg"), file("images/colours_p3.jpg.rgba"), 6);      // (a level more or less in a JPEG is a few of these)
+    try is_near("grey.jpg"&, file("images/colours_grey.jpg"), file("images/colours_grey.jpg.rgba"), 2);
+    try is_near("adobe.png"&, file("images/colours_adobe.png"), file("images/colours_adobe.png.rgba"), 1);
+    try is_near("prophoto.png"&, file("images/colours_prophoto.png"), file("images/colours_prophoto.png.rgba"), 1);
+    try is_near("table.png"&, file("images/colours_table.png"), file("images/colours_table.png.rgba"), 1);
+    try is_near("palette.png"&, file("images/colours_palette.png"), file("images/colours_palette.png.rgba"), 1);
+    try is_near("grey.png"&, file("images/colours_grey.png"), file("images/colours_grey.png.rgba"), 1);
+    return is_near("p3.webp"&, file("images/colours_p3.webp"), file("images/colours_p3.webp.rgba"), 1);
+};
+
+// The light is `want`'s, with what sRGB has no numbers for: brighter than
+// white, or more of a colour than there is.
+is_light := proc(name: *str, bytes: *[]u8, want: *[]u8) -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode_as(RgbaFloat, a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    try expect(pic.pixels.len * 16 == want.len);
+    far: f32 = 0;
+    for p: in pic.pixels, i: in 0.. {
+        most: f32 = 1;
+        for k: usize in 0..3 { most = std.math.max(most, std.math.abs(f32.bitcast(u32.read(want[i * 16 + k * 4..i * 16 + k * 4 + 4], .little)))) }
+        for v: in [p*.r, p*.g, p*.b], k: usize in 0.. {
+            should := f32.bitcast(u32.read(want[i * 16 + k * 4..i * 16 + k * 4 + 4], .little));
+            now := std.math.abs(v - should) / most;
+            if now > 0.0002 and far <= 0.0002 { println(f"{name}, pixel {i}, {k}: {v}, not {should}") }
+            far = std.math.max(far, now);
+        }
+        try expect(p*.a == 1);
+    }
+    return expect(far <= 0.0002);
+};
+
+test_light := proc() -> Result(Error) {
+    try is_light("linear"&, file("images/colours_linear.png"), file("images/colours_linear.png.light"));
+    try is_light("pq"&, file("images/colours_pq.png"), file("images/colours_pq.png.light"));
+    try is_light("p3 deep"&, file("images/colours_p3_deep.png"), file("images/colours_p3_deep.png.light"));
+    try is_light("p3 short"&, file("images/colours_p3_short.png"), file("images/colours_p3_short.png.light"));
+    try is_light("usual"&, file("images/colours_usual.png"), file("images/colours_usual.png.light"));
+    try is_light("cut"&, file("images/colours_bad_cut.png"), file("images/colours_usual.png.light"));
+    try is_light("text"&, file("images/colours_bad_text.png"), file("images/colours_usual.png.light"));
+    try is_light("cmyk"&, file("images/colours_bad_cmyk.png"), file("images/colours_usual.png.light"));
+    return is_light("bomb"&, file("images/colours_bad_bomb.png"), file("images/colours_usual.png.light"));
+};
+
+PICTURES := [
+    file("images/colours_p3.jpg"),
+    file("images/colours_grey.jpg"),
+    file("images/colours_adobe.png"),
+    file("images/colours_palette.png"),
+    file("images/colours_grey.png"),
+    file("images/colours_p3.webp"),
+    file("images/colours_pq.png"),
+    file("images/colours_p3_deep.png"),
+];
+
+// 16 bits and 8 are of the same light.
+kinds_agree := proc(bytes: *[]u8) -> Result(Error) {
+    a := std.testing.allocator;
+    light := image.decode_as(RgbaFloat, a, bytes).ok orelse return .{ .test = .failed };
+    defer light mut&.drop(a);
+    deep := image.decode_as(Rgba16, a, bytes).ok orelse return .{ .test = .failed };
+    defer deep mut&.drop(a);
+    plain := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+    defer plain mut&.drop(a);
+    of_light := image.convert(Rgba16, a, light&).ok orelse return .{ .test = .failed };
+    defer of_light mut&.drop(a);
+    for p: in deep.pixels, q: in of_light.pixels, r: in plain.pixels {
+        try expect(p* == q*);
+        try expect(std.math.abs(i32.from(p*.g) - i32.from(r*.g) * 257) <= 160);
+    }
+    return .ok;
+};
+
+// Numbers that aren't colours, and grey ones, are the file's own.
+as_stored := proc(bytes: *[]u8) -> Result(Error) {
+    a := std.testing.allocator;
+    own := image.decode_as([4]u8, a, bytes).ok orelse return .{ .test = .failed };
+    defer own mut&.drop(a);
+    pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    differs := false;
+    for p: in own.pixels, q: in pic.pixels {
+        differs = differs or p*[0] != q*.r or p*[1] != q*.g or p*[2] != q*.b;
+        try expect(p*[3] == q*.a);
+    }
+    return expect(differs);
+};
+
+test_kinds := proc() -> Result(Error) {
+    for bytes: in PICTURES {
+        try kinds_agree(bytes);
+        try as_stored(bytes);
+    }
+    a := std.testing.allocator;
+    // a height map with a profile: the numbers that were written
+    grey := image.decode_as(u8, a, file("images/colours_grey.png")).ok orelse return .{ .test = .failed };
+    defer grey mut&.drop(a);
+    own := image.decode_as([4]u8, a, file("images/colours_grey.png")).ok orelse return .{ .test = .failed };
+    defer own mut&.drop(a);
+    for p: in grey.pixels, q: in own.pixels { try expect(p* == q*[0]) }
+    // the greys at the end of `colours_adobe.png` as they were made
+    made := image.decode_as([4]u8, a, file("images/colours_adobe.png")).ok orelse return .{ .test = .failed };
+    defer made mut&.drop(a);
+    for p: in made.pixels[640..], i: usize in 0.. { try expect(p* == [u8.truncate(2 * i), u8.truncate(2 * i), u8.truncate(2 * i), u8.truncate((640 + i) * 5)]) }
+    // sRGB's own profile changes nothing
+    pic := image.decode(a, file("images/colours_srgb.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    for p: in pic.pixels[640..], i: usize in 0.. { try expect(p*.r == 2 * i and p*.g == 2 * i and p*.b == 2 * i) }
+    return .ok;
+};
+
+// By rows, and small.
+test_rows := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in [file("images/colours_adobe.png"), file("images/colours_p3_deep.png"), file("images/colours_palette.png")] {
+        pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        d := image.png.open(a, bytes).ok orelse return .{ .test = .failed };
+        defer d mut&.drop();
+        width := usize.from(d.width);
+        some := try a.alloc(Rgba, width * 5);
+        defer a.free(some);
+        y: usize = 0;
+        while true {
+            n := d mut&.rows(some).ok orelse return .{ .test = .failed };
+            if n == 0 { break }
+            try expect(std.mem.bytes_of(some[..n * width]).eq(std.mem.bytes_of(pic.pixels[y * width..(y + n) * width])));
+            y += n;
+        }
+        try expect(y == usize.from(d.height));
+    }
+    // a reduced JPEG has the colours of the whole one
+    small := image.thumbnail(a, file("images/colours_p3.jpg"), 32).ok orelse return .{ .test = .failed };
+    defer small mut&.drop(a);
+    try expect(small.width == 32 and small.height == 24);
+    whole := image.decode(a, file("images/colours_p3.jpg")).ok orelse return .{ .test = .failed };
+    defer whole mut&.drop(a);
+    for p: in small.pixels, i: usize in 0.. {
+        q := whole.pixels[i / 32 * 4 * 128 + 256 + i % 32 * 4 + 2]*;        // (the middle of its square)
+        far := std.math.max(std.math.max(apart(p*.r, q.r), apart(p*.g, q.g)), apart(p*.b, q.b));
+        // (near 0 a level of the JPEG is several of these)
+        if std.math.min(std.math.min(q.r, q.g), q.b) >= 48 { try expect(far <= 8) }
+    }
+    return .ok;
+};
+
+runs_out := proc(T: type, bytes: *[]u8) -> Result(Error) {
+    n: usize = 0;
+    while true {
+        few := std.heap.FailingAllocator.new(std.testing.allocator, n);
+        a := few mut&.allocator();
+        switch image.decode_as(T, a, bytes) {
+            .ok => pic: do {
+                made := pic;
+                made mut&.drop(a);
+                break;
+            }
+            .err => e: do { try expect(e == .out_of_memory) }
+        }
+        n += 1;
+    }
+    return expect(n > 1);
+};
+
+test_out_of_memory := proc() -> Result(Error) {
+    for bytes: in PICTURES {
+        try runs_out(Rgba, bytes);
+        try runs_out(RgbaFloat, bytes);
+        try runs_out([4]u8, bytes);
+    }
+    return .ok;
+};

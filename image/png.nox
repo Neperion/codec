@@ -1,15 +1,19 @@
 // PNG: every colour type and bit depth, palettes and their transparency
-// (tRNS), interlaced pictures; read into 8-bit RGBA (16-bit samples keep
-// their high byte). Written in the smallest colour layout the pixels allow,
-// each row with the filter that suits it. Both also a few rows at a time:
-// `open` and `begin`.
+// (tRNS), interlaced pictures; read into the kind of pixels asked for, all 16
+// bits of a sample where that has them. Written in the smallest colour layout
+// the pixels allow, each row with the filter that suits it. Both also a few
+// rows at a time: `open` and `begin`.
 std := import("std.nox");
 using std.prelude;
 compress := std.compress;
 types := import("types.nox");
+kinds := import("pixels.nox");
+colouring := import("colours.nox");
+exif := import("exif.nox");
 
 export {
     decode,
+    decode_as,
     open,
     Decoder,
     encode,
@@ -20,7 +24,9 @@ export {
 }
 
 Image := types.Image;
+ImageOf := types.ImageOf;
 Rgba := types.Rgba;
+Rgba16 := types.Rgba16;
 ImageError := types.ImageError;
 Limits := types.Limits;
 Allocator := std.mem.Allocator;
@@ -113,9 +119,11 @@ Decoder := struct {
     width: u32,
     height: u32,
     row: u32 = 0,                       // rows given so far
+    orientation: u8 = 1,                // how EXIF says to turn them (1: they are upright)
     a: Allocator,
     header: Header,
     palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256),
+    indexed: bool = false,              // the samples are places in `palette`
     key: ?[3]u16 = null,                // tRNS for grey and RGB: the colour that is see-through
     flow: ?*mut Flow = null,
     lines: *mut []u8 = std.mem.empty(u8),       // the row above, then those to come, each after its filter
@@ -124,6 +132,8 @@ Decoder := struct {
     left: u32 = 0,                      // rows of this pass still compressed
     row_size: usize = 0,              // the bytes of one of them, with its filter
     whole: *mut []Rgba = std.mem.empty(Rgba),   // an interlaced picture: its last pass has pixels in every other row
+    whole16: *mut []Rgba16 = std.mem.empty(Rgba16),     // or this, for samples of 16 bits
+    tint: ?*mut colouring.Colours = null,       // what the file's colours are, unless they are sRGB's
     failed: ?ImageError = null,
 };
 
@@ -137,11 +147,18 @@ Decoder := struct {
 open := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Decoder) {
     d := try read_head(a, bytes, limits);
     if d.header.interlaced {
-        if a.alloc(Rgba, usize.from(d.width) * usize.from(d.height)).ok => pixels: {
-            d.whole = pixels;
+        n := usize.from(d.width) * usize.from(d.height);
+        why: ?ImageError = null;
+        if d.header.depth < 16 {
+            if a.alloc(Rgba, n).ok => pixels: { d.whole = pixels } else { why = .out_of_memory }
+        } else if !limits.allow(u64.from(n), Rgba16.size) {
+            why = .too_large;
         } else {
+            if a.alloc(Rgba16, n).ok => pixels: { d.whole16 = pixels } else { why = .out_of_memory }
+        }
+        if why? => e: {
             d mut&.drop();
-            return .out_of_memory;
+            return e;
         }
     }
     return d;
@@ -149,14 +166,22 @@ open := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageE
 
 // Reads a PNG picture; `drop` it with the same allocator.
 decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    return decode_as(Rgba, a, bytes, limits);
+};
+
+// `decode` into another kind of pixels: `u16` or `Rgba16` keep all of a
+// 16-bit PNG.
+//
+//     heights := try png.decode_as(u16, a, bytes);
+decode_as := proc(T: type, a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
     d := try read_head(a, bytes, limits);
     defer d mut&.drop();
-    image := try Image.new(a, d.width, d.height, limits);
+    image := try ImageOf(T).new(a, d.width, d.height, limits);
     if (d mut&.all(image.pixels)).err => e: {
         image mut&.drop(a);
         return e;
     }
-    return image;
+    return exif.upright(a, image, d.orientation, limits);
 };
 
 // All but the pixels: the chunks, each with its checksum right, and room for
@@ -171,6 +196,7 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     data: u64 = 0;                      // the bytes of the IDAT chunks
     at := SIGNATURE.len;
     ended := false;
+    said: Said = .{ };
     while !ended {
         if at + 12 > bytes.len {
             return .truncated;
@@ -213,6 +239,8 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
             for i: in 0..palette_size {
                 d.palette[i] = .{ .r = body[i * 3]*, .g = body[i * 3 + 1]*, .b = body[i * 3 + 2]*, .a = 255 };
             }
+        } else if kind.eq("cICP"&) or kind.eq("iCCP"&) or kind.eq("sRGB"&) or kind.eq("gAMA"&) or kind.eq("cHRM"&) {
+            said mut&.chunk(kind, body);
         } else if kind.eq("tRNS"&) {
             if header? => h: {
                 if h.color == 3 {
@@ -224,6 +252,9 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
                     d.key = [u16.from(body[0]*) << 8 | u16.from(body[1]*), u16.from(body[2]*) << 8 | u16.from(body[3]*), u16.from(body[4]*) << 8 | u16.from(body[5]*)];
                 }
             }
+        } else if kind.eq("eXIf"&) {
+            // (after the pixels it is too late, as in browsers)
+            if data == 0 { d.orientation = exif.orientation_of(body) }
         } else if kind.eq("IDAT"&) {
             data += u64.from(len);
         } else if kind.eq("IEND"&) {
@@ -239,6 +270,16 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     d.header = h;
     d.width = h.width;
     d.height = h.height;
+    d.indexed = h.color == 3 or h.depth < 8;
+    if h.color == 0 and h.depth < 8 {
+        // greys of a few bits: at most 16 of them
+        most := (u16.from(1) << u16.from(h.depth)) - 1;
+        for v: in 0..most + 1 {
+            g := u8.truncate(v * (255 / most));
+            seen := d.key == null or d.key?[0] != v;
+            d.palette[usize.from(v)] = .{ .r = g, .g = g, .b = g, .a = 255 if seen else 0 };
+        }
+    }
     // DEFLATE makes at most 258 bytes of 2 bits: fewer than the picture has
     // are found out here, before its memory is taken
     needed: u64 = 0;
@@ -255,7 +296,10 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     row := h.row_bytes(h.width);
     room := row * (1 + std.math.min(std.math.max(BATCH / row, 1), u64.from(h.height)));
     if room > u64.from(usize.max) { return .out_of_memory }
+    d.tint = said&.colours(a, h.color == 0 or h.color == 4).ok orelse return .out_of_memory;
+    @failed defer if d.tint? => tint: { a.destroy(tint) };
     flow := a.create(Flow).ok orelse return .out_of_memory;
+    break @failed;
     flow*.bytes = bytes;
     flow*.at = SIGNATURE.len;
     flow*.chunk = ""&;
@@ -272,76 +316,253 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     return d;
 };
 
+// What the chunks about colours say.
+Said := struct {
+    numbers: ?[2]u8 = null,             // cICP: the colours and the curve
+    profile: *[]u8 = ""&,               // iCCP's, compressed
+    srgb: bool = false,
+    gamma: ?f64 = null,
+    places: ?[4][2]f64 = null,          // cHRM: x and y of red, green, blue and white
+};
+
+Said.chunk := proc(this: *mut Self, kind: *[]u8, body: *[]u8) {
+    if kind.eq("cICP"&) {
+        // (its third number is 0: red, green and blue; the last 1: all of the range)
+        if body.len == 4 and body[2]* == 0 and body[3]* == 1 { this*.numbers = [body[0]*, body[1]*] }
+    } else if kind.eq("iCCP"&) {
+        // a name of up to 79 bytes, a 0, and 0 for zlib
+        for b: in body[..std.math.min(body.len, 80)], i: usize in 0.. {
+            if b* == 0 {
+                if body.len > i + 2 and body[i + 1]* == 0 { this*.profile = body[i + 2..] }
+                break;
+            }
+        }
+    } else if kind.eq("sRGB"&) {
+        this*.srgb = true;
+    } else if kind.eq("gAMA"&) {
+        if body.len == 4 { this*.gamma = f64.from(big32(body, 0)) / 100000.0 }
+    } else if body.len == 32 {
+        part := proc(b: *[]u8, i: usize) -> f64 { return f64.from(big32(b, i * 4)) / 100000.0 };
+        this*.places = [[part(body, 2), part(body, 3)], [part(body, 4), part(body, 5)], [part(body, 6), part(body, 7)], [part(body, 0), part(body, 1)]];
+    }
+};
+
+// Which colours those are, null for sRGB's. The first of cICP, iCCP, sRGB
+// and gAMA with cHRM counts, as PNG says.
+Said.colours := proc(this: *Self, a: Allocator, grey: bool) -> Result(std.mem.AllocError, ?*mut colouring.Colours) {
+    if this*.numbers? => n: {
+        if (try colouring.from_numbers(a, n[0], n[1]))? => known: { return .{ .ok = known.colours } }
+    }
+    if this*.profile.len > 0 {
+        // (one that is damaged or endless says nothing)
+        switch compress.zlib.decompress(a, this*.profile, .{ .max_size = 4 << 20 }) {
+            .ok => profile: do {
+                defer a.free(profile);
+                return colouring.from_profile(a, profile, grey);
+            }
+            .err => why: do {
+                if why == .alloc { return .out_of_memory }
+            }
+        }
+    }
+    if this*.srgb or this*.gamma == null and this*.places == null { return .{ .ok = null } }
+    return colouring.from_primaries(a, this*.gamma, this*.places);
+};
+
 // Frees what the decoder holds (not `bytes`).
 Decoder.drop := proc(this: *mut Self) {
     if this*.flow? => flow: { this*.a.destroy(flow) }
     if this*.lines.len > 0 { this*.a.free(this*.lines) }
     if this*.whole.len > 0 { this*.a.free(this*.whole) }
+    if this*.whole16.len > 0 { this*.a.free(this*.whole16) }
+    if this*.tint? => tint: { this*.a.destroy(tint) }
     this* = undefined;
 };
 
-// The next rows, from the top, into `out`: as many whole ones as fit.
-// Returns how many, 0 after the last. A damaged file gives the rows before
-// the damage, then its error.
-Decoder.rows := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError, usize) {
-    w := usize.from(this*.width);
-    most := std.math.min(out.len / w, usize.from(this*.height - this*.row));
-    if this*.header.interlaced and this*.row == 0 and this*.failed == null {
-        if (this.passes(this*.whole)).err => e: { this*.failed = e }
-    }
-    if this*.failed? => e: { return e }
-    if this*.header.interlaced {
-        from := usize.from(this*.row) * w;
-        std.mem.copy(out, this*.whole[from..from + most * w]);
-        this*.row += u32.truncate(most);
+with T: type {
+    // The next rows, from the top, into `out`: as many whole ones as fit, in the
+    // kind of pixels that `out` has. Returns how many, 0 after the last. A
+    // damaged file gives the rows before the damage, then its error.
+    Decoder.rows := proc(this: *mut Self, out: *mut []T) -> Result(ImageError, usize) {
+        w := usize.from(this*.width);
+        most := std.math.min(out.len / w, usize.from(this*.height - this*.row));
+        if this*.header.interlaced and this*.row == 0 and this*.failed == null {
+            made := this.passes(this*.whole16, false) if this*.header.depth == 16 else this.passes(this*.whole, false);
+            if made.err => e: { this*.failed = e }
+        }
+        if this*.failed? => e: { return e }
+        if this*.header.interlaced {
+            from := usize.from(this*.row) * w;
+            if this*.header.depth == 16 {
+                this.finished(this*.whole16[from..from + most * w], out[..most * w]);
+            } else {
+                this.finished(this*.whole[from..from + most * w], out[..most * w]);
+            }
+            this*.row += u32.truncate(most);
+            return most;
+        }
+        for y: in 0..most {
+            switch this.line() {
+                .ok => line: do { this.convert(line, out[y * w..(y + 1) * w], true) }
+                .err => e: do {
+                    this*.failed = e;
+                    if y > 0 { return y }
+                    return e;
+                }
+            }
+            this*.row += 1;
+        }
+        if most > 0 and this*.row == this*.height { this.finish() }
         return most;
-    }
-    for y: in 0..most {
-        switch this.line() {
-            .ok => line: do { this.convert(line, out[y * w..(y + 1) * w]) }
-            .err => e: do {
-                this*.failed = e;
-                if y > 0 { return y }
-                return e;
+    };
+
+    // The whole picture into `out`.
+    Decoder.all := proc(this: *mut Self, out: *mut []T) -> Result(ImageError) {
+        if this*.header.interlaced {
+            return this.passes(out, true);
+        }
+        w := usize.from(this*.width);
+        while usize.from(this*.row) * w < out.len {
+            _ = try this.rows(out[usize.from(this*.row) * w..]);
+        }
+        if this*.failed? => e: { return e }
+        return .ok;
+    };
+
+    // The seven passes of an interlaced picture into `out`, as sRGB (`right`)
+    // or as the file has its colours.
+    Decoder.passes := proc(this: *mut Self, out: *mut []T, right: bool) -> Result(ImageError) {
+        h := this*.header;
+        bits := channels_of(h.color) * usize.from(h.depth);
+        for p: in PASSES& {
+            (columns:, rows:) = pass_size(h, p*);
+            if columns == 0 { continue }
+            this.begin_pass(columns, rows);
+            for y: in 0..rows {
+                line := try this.line();
+                row := out[usize.from(p*[1] + y * p*[3]) * usize.from(h.width)..];
+                some: [128]T = undefined;
+                x: usize = 0;
+                while x < usize.from(columns) {
+                    n := std.math.min(usize.from(columns) - x, some.len);
+                    this.convert(line[x * bits / 8..], some mut&[..n], right);
+                    for q: in some&[..n], k: in x.. { row[usize.from(p*[0]) + k * usize.from(p*[2])]* = q* }
+                    x += n;
+                }
             }
         }
-        this*.row += 1;
-    }
-    if most > 0 and this*.row == this*.height { this.finish() }
-    return most;
-};
+        this.finish();
+        if this*.failed? => e: { return e }
+        return .ok;
+    };
 
-// The whole picture into `out`.
-Decoder.all := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError) {
-    if this*.header.interlaced {
-        return this.passes(out);
-    }
-    w := usize.from(this*.width);
-    while usize.from(this*.row) * w < out.len {
-        _ = try this.rows(out[usize.from(this*.row) * w..]);
-    }
-    if this*.failed? => e: { return e }
-    return .ok;
-};
-
-// The seven passes of an interlaced picture into `out`.
-Decoder.passes := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError) {
-    h := this*.header;
-    for p: in PASSES& {
-        (columns:, rows:) = pass_size(h, p*);
-        if columns == 0 { continue }
-        this.begin_pass(columns, rows);
-        for y: in 0..rows {
-            line := try this.line();
-            row := out[usize.from(p*[1] + y * p*[3]) * usize.from(h.width)..];
-            for x: in 0..columns {
-                row[usize.from(p*[0] + x * p*[2])]* = pixel(line, usize.from(x), h, this*.palette&, this*.key);
+    // A row's bytes as pixels, as sRGB (`right`) or as the file has its
+    // colours.
+    Decoder.convert := proc(this: *Self, line: *[]u8, out: *mut []T, right: bool) {
+        if kinds.is_colour(T) {
+            if right {
+                if this*.tint? => tint: {
+                    if this*.header.depth == 16 { this.in_parts(Rgba16, tint, line, out) } else { this.in_parts(Rgba, tint, line, out) }
+                    return;
+                }
             }
         }
-    }
-    this.finish();
-    if this*.failed? => e: { return e }
-    return .ok;
+        h := this*.header;
+        if h.depth == 16 {
+            spread(u16, h.color, line, out);
+            this.see_through(u16, line, out);
+        } else if !this*.indexed {
+            spread(u8, h.color, line, out);
+            this.see_through(u8, line, out);
+        } else if h.depth == 8 {
+            for p: in out, i: in line { p* = kinds.to(T, this*.palette[i*]) }
+        } else {
+            depth := usize.from(h.depth);
+            most := (usize.from(1) << depth) - 1;
+            for p: in out, x: in 0.. {
+                i := usize.from(line[x * depth / 8]*) >> (8 - depth - x * depth % 8);
+                p* = kinds.to(T, this*.palette[i & most]);
+            }
+        }
+    };
+
+    // The same by way of `S`s, a few at a time: the file's colours, which then
+    // become sRGB's.
+    Decoder.in_parts := proc(this: *Self, S: type, tint: *colouring.Colours, line: *[]u8, out: *mut []T) {
+        bits := channels_of(this*.header.color) * usize.from(this*.header.depth);
+        some: [128]S = undefined;
+        x: usize = 0;
+        while x < out.len {
+            n := std.math.min(out.len - x, some.len);
+            this.convert(line[x * bits / 8..], some mut&[..n], false);
+            tint.turn(T, some&[..n], out[x..x + n]);
+            x += n;
+        }
+    };
+
+    // Takes the opacity off the pixels that have tRNS's colour.
+    Decoder.see_through := proc(this: *Self, S: type, line: *[]u8, out: *mut []T) {
+        if !kinds.is_grey(T) {
+            key := this*.key? orelse return;
+            n := channels_of(this*.header.color);
+            for p: in out, x: in 0.. {
+                same := true;
+                for c: in 0..n { same = same and u16.from(number(S, line, x * n + c)) == key[c] }
+                if same {
+                    if kinds.is_four(T) { p*[3] = 0 } else { p*.a = 0 }
+                }
+            }
+        }
+    };
+
+    // Pixels of whole samples (`S`s) that aren't in a palette: each layout in
+    // a loop of its own.
+    spread := proc(S: type, color: u8, line: *[]u8, out: *mut []T) {
+        Whole := kinds.colour_of(S);
+        switch color {
+            0 do {
+                for p: in out, i: in 0.. { p* = kinds.to(T, number(S, line, i)) }
+            }
+            2 do {
+                for p: in out, i: in 0.. {
+                    p* = kinds.to(T, Whole{ .r = number(S, line, i * 3), .g = number(S, line, i * 3 + 1), .b = number(S, line, i * 3 + 2), .a = S.max });
+                }
+            }
+            4 do {
+                for p: in out, i: in 0.. {
+                    g := number(S, line, i * 2);
+                    p* = kinds.to(T, Whole{ .r = g, .g = g, .b = g, .a = number(S, line, i * 2 + 1) });
+                }
+            }
+            else {
+                if (T == Rgba or T == [4]u8) and S == u8 {
+                    std.mem.copy(std.mem.mut_bytes_of(out), line[..out.len * 4]);
+                } else {
+                    for p: in out, i: in 0.. {
+                        p* = kinds.to(T, Whole{ .r = number(S, line, i * 4), .g = number(S, line, i * 4 + 1), .b = number(S, line, i * 4 + 2), .a = number(S, line, i * 4 + 3) });
+                    }
+                }
+            }
+        }
+    };
+}
+
+with S: type, T: type {
+    // The file's colours in the kind that `out` has.
+    Decoder.finished := proc(this: *Self, from: *[]S, out: *mut []T) {
+        if kinds.is_colour(T) {
+            if this*.tint? => tint: {
+                tint.turn(T, from, out);
+                return;
+            }
+        }
+        for p: in from, o: in out { o* = kinds.to(T, p*) }
+    };
+}
+
+// Sample `i` of a row: PNG has the high byte of 16 bits first.
+number := proc.inline(S: type, line: *[]u8, i: usize) -> S {
+    if S == u8 { return line[i]* } else { return u16.from(line[i * 2]*) << 8 | u16.from(line[i * 2 + 1]*) }
 };
 
 // Before the first row of `rows` ones of `columns` pixels: the row above it
@@ -425,99 +646,16 @@ unfilter := proc(filter: u8, line: *mut []u8, above: *[]u8, step: usize) -> bool
     return true;
 };
 
-// A row's bytes as pixels: the usual layouts each in a loop of its own.
-Decoder.convert := proc(this: *Self, line: *[]u8, out: *mut []Rgba) {
-    h := this*.header;
-    if h.depth == 8 and this*.key == null {
-        switch h.color {
-            0 do {
-                for p: in out, g: in line { p* = .{ .r = g*, .g = g*, .b = g*, .a = 255 } }
-            }
-            2 do {
-                for p: in out, i: in 0.. { p* = .{ .r = line[i * 3]*, .g = line[i * 3 + 1]*, .b = line[i * 3 + 2]*, .a = 255 } }
-            }
-            3 do {
-                for p: in out, i: in line { p* = this*.palette[i*] }
-            }
-            4 do {
-                for p: in out, i: in 0.. { p* = .{ .r = line[i * 2]*, .g = line[i * 2]*, .b = line[i * 2]*, .a = line[i * 2 + 1]* } }
-            }
-            else { std.mem.copy(std.mem.mut_bytes_of(out), line) }
-        }
-        return;
-    }
-    for p: in out, x: in 0.. { p* = pixel(line, x, h, this*.palette&, this*.key) }
-};
-
-// Sample `i` of a row (of `depth` bits), scaled to 16 bits.
-sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
-    switch depth {
-        16 do { return u16.from(row[i * 2]*) << 8 | u16.from(row[i * 2 + 1]*) }
-        8 do { return u16.from(row[i]*) * 257 }
-        else {
-            d := usize.from(depth);
-            bit := i * d;
-            v := (row[bit / 8]* >> u8.from(8 - d - bit % 8)) & u8.truncate((usize.from(1) << d) - 1);
-            max := (u16.from(1) << u16.from(depth)) - 1;
-            return u16.from(v) * (65535 / max);
-        }
-    }
-};
-
-// The raw index or value (not scaled), for palettes and the tRNS key.
-raw_sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
-    switch depth {
-        16 do { return u16.from(row[i * 2]*) << 8 | u16.from(row[i * 2 + 1]*) }
-        8 do { return u16.from(row[i]*) }
-        else {
-            d := usize.from(depth);
-            bit := i * d;
-            return u16.from((row[bit / 8]* >> u8.from(8 - d - bit % 8)) & u8.truncate((usize.from(1) << d) - 1));
-        }
-    }
-};
-
-pixel := proc(row: *[]u8, x: usize, h: Header, palette: *[256]Rgba, key: ?[3]u16) -> Rgba {
-    hi := proc(v: u16) -> u8 {
-        return u8.truncate(v >> 8);
-    };
-    switch h.color {
-        0 do {
-            g := sample(row, x, h.depth);
-            alpha: u8 = 255;
-            if key? => k: {
-                if raw_sample(row, x, h.depth) == k[0] { alpha = 0 }
-            }
-            return .{ .r = hi(g), .g = hi(g), .b = hi(g), .a = alpha };
-        }
-        2 do {
-            alpha: u8 = 255;
-            if key? => k: {
-                if raw_sample(row, x * 3, h.depth) == k[0] and raw_sample(row, x * 3 + 1, h.depth) == k[1] and raw_sample(row, x * 3 + 2, h.depth) == k[2] {
-                    alpha = 0;
-                }
-            }
-            return .{ .r = hi(sample(row, x * 3, h.depth)), .g = hi(sample(row, x * 3 + 1, h.depth)), .b = hi(sample(row, x * 3 + 2, h.depth)), .a = alpha };
-        }
-        3 do { return palette*[usize.from(raw_sample(row, x, h.depth))] }
-        4 do {
-            g := hi(sample(row, x * 2, h.depth));
-            return .{ .r = g, .g = g, .b = g, .a = hi(sample(row, x * 2 + 1, h.depth)) };
-        }
-        else {
-            return .{ .r = hi(sample(row, x * 4, h.depth)), .g = hi(sample(row, x * 4 + 1, h.depth)), .b = hi(sample(row, x * 4 + 2, h.depth)), .a = hi(sample(row, x * 4 + 3, h.depth)) };
-        }
-    }
-};
-
 // ---------------------------------------------------------------- writing
 
-// How a PNG is written: how hard DEFLATE looks for repeats.
-Options := struct { level: compress.flate.Level = .default };
+// How a PNG is written: how hard DEFLATE looks for repeats, and what the
+// file says of the photo (`image.exif`; not its orientation, as the picture
+// is upright).
+Options := struct { level: compress.flate.Level = .default, exif: ?exif.Exif = null };
 
-// What a written PNG holds of each pixel: its red value alone for the grey
-// ones, opacity or not.
-Kind := union { grey:, grey_alpha:, rgb:, rgba: };
+// What a written PNG holds of each pixel: its brightness or its colour,
+// opacity or not, in 8 bits each or in 16.
+Kind := union { grey:, grey_alpha:, rgb:, rgba:, grey16:, grey_alpha16:, rgb16:, rgba16: };
 
 // Image data in one chunk, at most.
 CHUNK := 32 * 1024;
@@ -529,10 +667,12 @@ Encoder := struct {
     row: u32 = 0,                       // rows written so far
     a: Allocator,
     color: u8,                          // PNG's number for the kind; 3 is a palette
-    channels: usize,                    // bytes a pixel
+    deep: bool,                         // 16 bits a sample
+    step: usize,                        // bytes a pixel
     colors: ?*Colors = null,            // the palette
     pack: *mut Pack,
     lines: *mut []u8,                   // the row above, this one, and what each filter makes of it
+    about: *mut []u8 = std.mem.empty(u8),       // the EXIF data
 };
 
 // What makes chunks of the compressed rows. It stays where it was made, as
@@ -578,40 +718,46 @@ write_chunk := proc(out: *mut std.io.Writer, kind: *str, data: *[]u8) -> Result(
 //     }
 //     try e mut&.finish();
 //
-// `kind` says what the file keeps of the pixels: `.rgb` drops their opacity,
-// the grey kinds take their red. It holds two rows of the picture and about
-// 600 KB.
+// `kind` says what the file keeps of the pixels, whatever kind those are:
+// `.rgb` drops their opacity, `.grey` their colour too. It holds two rows of
+// the picture and about 600 KB.
 begin := proc(a: Allocator, out: *mut std.io.Writer, width: u32, height: u32, kind: Kind, options: Options = .{ }) -> Result(ImageError, Encoder) {
-    color: u8 = 6;
     switch kind {
-        .grey do { color = 0 }
-        .grey_alpha do { color = 4 }
-        .rgb do { color = 2 }
-        .rgba do { }
+        .grey do { return begin_as(a, out, width, height, 0, false, options) }
+        .grey_alpha do { return begin_as(a, out, width, height, 4, false, options) }
+        .rgb do { return begin_as(a, out, width, height, 2, false, options) }
+        .rgba do { return begin_as(a, out, width, height, 6, false, options) }
+        .grey16 do { return begin_as(a, out, width, height, 0, true, options) }
+        .grey_alpha16 do { return begin_as(a, out, width, height, 4, true, options) }
+        .rgb16 do { return begin_as(a, out, width, height, 2, true, options) }
+        .rgba16 do { return begin_as(a, out, width, height, 6, true, options) }
     }
-    return begin_as(a, out, width, height, color, options);
 };
 
-begin_as := proc(a: Allocator, out: *mut std.io.Writer, width: u32, height: u32, color: u8, options: Options) -> Result(ImageError, Encoder) {
+begin_as := proc(a: Allocator, out: *mut std.io.Writer, width: u32, height: u32, color: u8, deep: bool, options: Options) -> Result(ImageError, Encoder) {
     if width == 0 or height == 0 or width > u32.from(i32.max) or height > u32.from(i32.max) {
         return .{ .unsupported = "PNG pictures are 1 to 2^31 - 1 pixels across"& };
     }
-    channels := channels_of(color);
-    if width > (u32.max >> 5) and usize.bits < 64 { return .too_large }     // (six rows of four bytes)
-    lines := a.alloc(u8, LINES * usize.from(width) * channels).ok orelse return .out_of_memory;
+    step := channels_of(color) * (2 if deep else 1);
+    if width > (u32.max >> 6) and usize.bits < 64 { return .too_large }     // (six rows of eight bytes)
+    lines := a.alloc(u8, LINES * usize.from(width) * step).ok orelse return .out_of_memory;
     std.mem.set(lines, 0);
     @failed defer a.free(lines);
+    about: *mut []u8 = std.mem.empty(u8);
+    @failed defer a.free(about);
+    if options.exif? => given: { about = exif.pack(a, given&).ok orelse return .out_of_memory }
     pack := a.create(Pack).ok orelse return .out_of_memory;
     break @failed;
     pack*.out = out;
     pack*.chunk = .{ .vtable = pack_vtable&, .ctx = usize.from(pack), .buffer = pack*.buffer mut&[..] };
     pack*.deflate mut&.init(pack*.chunk mut&, options.level);
-    return Encoder{ .width = width, .height = height, .a = a, .color = color, .channels = channels, .pack = pack, .lines = lines };
+    return Encoder{ .width = width, .height = height, .a = a, .color = color, .deep = deep, .step = step, .pack = pack, .lines = lines, .about = about };
 };
 
 // Frees what it holds. (The picture is only whole after `finish`.)
 Encoder.drop := proc(this: *mut Self) {
     this*.a.free(this*.lines);
+    this*.a.free(this*.about);
     this*.a.destroy(this*.pack);
     this* = undefined;
 };
@@ -623,9 +769,10 @@ Encoder.write_head := proc(this: *mut Self) -> Result(std.io.WriteError) {
     head: [13]u8 = [0].repeat(13);
     this*.width.write(head mut&[0..4], .big);
     this*.height.write(head mut&[4..8], .big);
-    head[8] = 8;                                // bits a sample
+    head[8] = 16 if this*.deep else 8;          // bits a sample
     head[9] = this*.color;
     try write_chunk(out, "IHDR"&, head&[..]);
+    if this*.about.len > 0 { try write_chunk(out, "eXIf"&, this*.about) }
     if this*.colors? => c: {
         parts: [768]u8 = undefined;
         for p: in c*.palette&[..c*.count], i: in 0.. {
@@ -645,36 +792,93 @@ Encoder.write_head := proc(this: *mut Self) -> Result(std.io.WriteError) {
     return .ok;
 };
 
-// Writes the next rows, whole ones: `pixels` holds one after the other. A
-// panic when there are more than the picture has.
-Encoder.rows := proc(this: *mut Self, pixels: *[]Rgba) -> Result(std.io.WriteError) {
-    width := usize.from(this*.width);
-    if pixels.len % width != 0 or pixels.len / width > usize.from(this*.height - this*.row) {
-        std.panic("png.Encoder.rows: not whole rows, or more than the picture has");
-    }
-    if this*.row == 0 and pixels.len > 0 { try this.write_head() }
-    size := width * this*.channels;
-    rest := pixels;
-    while rest.len > 0 {
-        // (the row above and this one take turns)
-        turn := usize.from(this*.row % 2) * size;
-        line := this*.lines[turn..turn + size];
-        above := this*.lines[size - turn..size - turn + size];
-        this.pack_row(line, rest[..width]);
-        rest = rest[width..];
-        deflate := this*.pack*.deflate mut&;
-        if this*.color == 3 {
-            try deflate.write([0]&);            // (its bytes are no amounts: no filter fits)
-            try deflate.write(line);
-        } else {
-            best := choose_filter(this*.lines[2 * size..], line, above, this*.channels);
-            try deflate.write([u8.truncate(best)]&);
-            try deflate.write(line if best == 0 else this*.lines[(best + 1) * size..(best + 2) * size]);
+with T: type {
+    // Writes the next rows, whole ones: `pixels` holds one after the other, of
+    // any kind. A panic when there are more than the picture has.
+    Encoder.rows := proc(this: *mut Self, pixels: *[]T) -> Result(std.io.WriteError) {
+        width := usize.from(this*.width);
+        if pixels.len % width != 0 or pixels.len / width > usize.from(this*.height - this*.row) {
+            std.panic("png.Encoder.rows: not whole rows, or more than the picture has");
         }
-        this*.row += 1;
-    }
-    return .ok;
-};
+        if this*.row == 0 and pixels.len > 0 { try this.write_head() }
+        size := width * this*.step;
+        rest := pixels;
+        while rest.len > 0 {
+            // (the row above and this one take turns)
+            turn := usize.from(this*.row % 2) * size;
+            line := this*.lines[turn..turn + size];
+            above := this*.lines[size - turn..size - turn + size];
+            this.pack_row(line, rest[..width]);
+            rest = rest[width..];
+            deflate := this*.pack*.deflate mut&;
+            if this*.color == 3 {
+                try deflate.write([0]&);            // (its bytes are no amounts: no filter fits)
+                try deflate.write(line);
+            } else {
+                best := choose_filter(this*.lines[2 * size..], line, above, this*.step);
+                try deflate.write([u8.truncate(best)]&);
+                try deflate.write(line if best == 0 else this*.lines[(best + 1) * size..(best + 2) * size]);
+            }
+            this*.row += 1;
+        }
+        return .ok;
+    };
+
+    // The bytes of a row of pixels.
+    Encoder.pack_row := proc(this: *Self, line: *mut []u8, pixels: *[]T) {
+        if this*.color == 3 {
+            colors := this*.colors? orelse return;
+            for p: in pixels, b: in line { b* = u8.truncate(colors*.slots[colors.slot(kinds.to(Rgba, p*))]) }
+        } else if this*.deep {
+            gather(u16, this*.color, line, pixels);
+        } else {
+            gather(u8, this*.color, line, pixels);
+        }
+    };
+
+    // The pixels as samples (`S`s), each layout in a loop of its own.
+    gather := proc(S: type, color: u8, line: *mut []u8, pixels: *[]T) {
+        Whole := kinds.colour_of(S);
+        switch color {
+            0 do {
+                for p: in pixels, i: in 0.. { put(line, i, kinds.to(S, p*)) }
+            }
+            2 do {
+                for p: in pixels, i: in 0.. {
+                    q := kinds.to(Whole, p*);
+                    put(line, i * 3, q.r);
+                    put(line, i * 3 + 1, q.g);
+                    put(line, i * 3 + 2, q.b);
+                }
+            }
+            4 do {
+                for p: in pixels, i: in 0.. {
+                    put(line, i * 2, kinds.to(S, p*));
+                    put(line, i * 2 + 1, kinds.to(Whole, p*).a);
+                }
+            }
+            else {
+                for p: in pixels, i: in 0.. {
+                    q := kinds.to(Whole, p*);
+                    put(line, i * 4, q.r);
+                    put(line, i * 4 + 1, q.g);
+                    put(line, i * 4 + 2, q.b);
+                    put(line, i * 4 + 3, q.a);
+                }
+            }
+        }
+    };
+
+    // Sample `i` of a row.
+    put := proc.inline(line: *mut []u8, i: usize, v: T) {
+        if T == u8 {
+            line[i]* = v;
+        } else {
+            line[i * 2]* = u8.truncate(v >> 8);
+            line[i * 2 + 1]* = u8.truncate(v);
+        }
+    };
+}
 
 // Writes the end of the picture. A panic when rows are missing. (The
 // output isn't flushed.)
@@ -685,33 +889,6 @@ Encoder.finish := proc(this: *mut Self) -> Result(std.io.WriteError) {
     try this*.pack*.deflate mut&.finish();
     try this*.pack*.chunk mut&.flush();
     return write_chunk(this*.pack*.out, "IEND"&, ""&);
-};
-
-// The bytes of a row of pixels.
-Encoder.pack_row := proc(this: *Self, line: *mut []u8, pixels: *[]Rgba) {
-    switch this*.color {
-        0 do {
-            for p: in pixels, b: in line { b* = p*.r }
-        }
-        2 do {
-            for p: in pixels, i: in 0.. {
-                line[i * 3]* = p*.r;
-                line[i * 3 + 1]* = p*.g;
-                line[i * 3 + 2]* = p*.b;
-            }
-        }
-        3 do {
-            colors := this*.colors? orelse return;
-            for p: in pixels, b: in line { b* = u8.truncate(colors*.slots[colors.slot(p*)]) }
-        }
-        4 do {
-            for p: in pixels, i: in 0.. {
-                line[i * 2]* = p*.r;
-                line[i * 2 + 1]* = p*.a;
-            }
-        }
-        else { std.mem.copy(line, std.mem.bytes_of(pixels)) }
-    }
 };
 
 // ---- filters
@@ -841,31 +1018,38 @@ Colors.find := proc(this: *mut Self, pixels: *[]Rgba) -> bool {
     return true;
 };
 
-// The picture as a PNG, allocated with `a`.
-//
-// The smallest layout the pixels allow: a palette when they have at most
-// 256 colours (and they aren't all grey), grey when every pixel is, no
-// opacity channel when every pixel is opaque. Each row gets the filter
-// whose bytes are the smallest; palette rows stay unfiltered.
-encode := proc(a: Allocator, image: *Image, options: Options = .{ }) -> Result(ImageError, *mut []u8) {
-    opaque := true;
-    grey := true;
-    for p: in image*.pixels {
-        opaque = opaque and p*.a == 255;
-        grey = grey and p*.r == p*.g and p*.g == p*.b;
-    }
-    colors: Colors = .{ };
-    indexed := !grey and colors mut&.find(image*.pixels);
-    color: u8 = 3 if indexed else 0 if grey and opaque else 4 if grey else 2 if opaque else 6;
-    out := std.io.Allocating.new(a);
-    @failed defer out mut&.drop();
-    e := try begin_as(a, out.writer mut&, image*.width, image*.height, color, options);
-    defer e mut&.drop();
-    if indexed { e.colors = colors& }
-    // (nothing but memory can be missing here)
-    if e mut&.rows(image*.pixels).err => _ { return .out_of_memory }
-    if e mut&.finish().err => _ { return .out_of_memory }
-    made := out mut&.to_owned_slice().ok orelse return .out_of_memory;
-    break @failed;
-    return made;
-};
+with T: type {
+    // The picture as a PNG, allocated with `a`: of 8 bits, or of 16 when its
+    // pixels have more than 8.
+    //
+    // The smallest layout the pixels allow: a palette when they have at most
+    // 256 colours (of 8 bits, and not all grey), grey when every pixel is, no
+    // opacity channel when every pixel is opaque. Each row gets the filter
+    // whose bytes are the smallest; palette rows stay unfiltered.
+    encode := proc(a: Allocator, image: *ImageOf(T), options: Options = .{ }) -> Result(ImageError, *mut []u8) {
+        opaque := true;
+        grey := true;
+        if !kinds.is_grey(T) {
+            for p: in image*.pixels {
+                opaque = opaque and kinds.opaque(p*);
+                grey = grey and kinds.colourless(p*);
+            }
+        }
+        deep := T != u8 and T != Rgba and T != [4]u8;
+        colors: Colors = .{ };
+        indexed := false;
+        if T == Rgba { indexed = !grey and colors mut&.find(image*.pixels) }
+        color: u8 = 3 if indexed else 0 if grey and opaque else 4 if grey else 2 if opaque else 6;
+        out := std.io.Allocating.new(a);
+        @failed defer out mut&.drop();
+        e := try begin_as(a, out.writer mut&, image*.width, image*.height, color, deep, options);
+        defer e mut&.drop();
+        if indexed { e.colors = colors& }
+        // (nothing but memory can be missing here)
+        if e mut&.rows(image*.pixels).err => _ { return .out_of_memory }
+        if e mut&.finish().err => _ { return .out_of_memory }
+        made := out mut&.to_owned_slice().ok orelse return .out_of_memory;
+        break @failed;
+        return made;
+    };
+}

@@ -1,0 +1,205 @@
+// What cameras write beside a photo (EXIF): read from files that Pillow
+// wrote and from made ones whose values say nothing, and written, which
+// Pillow and exifread then read (tests/make_exif.py).
+//
+//     nox test tests/exif_test.nox          (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+near := proc(a: ?f64, b: f64) -> bool {
+    return std.math.abs((a? orelse return false) - b) < 1e-9;
+};
+
+is := proc(a: ?*str, b: *str) -> bool {
+    return (a? orelse return false).eq(b);
+};
+
+test_read := proc() -> Result(Error) {
+    for bytes: in [file("images/exif.jpg"), file("images/exif.webp")] {
+        about := image.exif(bytes)? orelse return .{ .test = .failed };
+        try expect(is(about.make, "Example"&) and is(about.model, "Camera 7"&) and is(about.software, "1.0"&));
+        try expect(is(about.copyright, "© Müller"&) and is(about.lens, "back camera f/1.8"&));
+        try expect(about.artist == null and about.description == null and about.orientation == 1);
+        try expect(near(about.exposure, 1.0 / 250.0) and near(about.f_number, 1.8) and near(about.compensation, -2.0 / 3.0));
+        try expect(near(about.focal_length, 6.75) and near(about.focal_length_35mm, 24));
+        try expect(about.iso == 640 and about.flash == true);
+        taken := about.taken? orelse return .{ .test = .failed };
+        try expect(taken.date == std.time.Date{ .year = 2026, .month = 12, .day = 31 });
+        try expect(taken.hour == 17 and taken.minute == 5 and taken.second == 9 and taken.nanosecond == 250_000_000 and taken.offset == 3600);
+        moment := taken.moment()? orelse return .{ .test = .failed };
+        try expect(moment&.unix_seconds() == 1798733109);
+        place := about.place? orelse return .{ .test = .failed };
+        try expect(near(place.latitude, 52.0 + 31.0 / 60.0 + 12.45 / 3600.0) and near(place.longitude, -(13.0 + 24.0 / 60.0 + 17.88 / 3600.0)));
+        try expect(near(place.altitude, -12.5) and near(place.direction, 270));
+    }
+    try expect(image.exif(file("images/exif_none.jpg")) == null);
+    return expect(image.exif(file("images/photo.png")) == null);
+};
+
+// Values that say nothing: fractions over 0, a clock that was never set,
+// blanks, text that isn't UTF-8, a day and an orientation that don't exist.
+test_nothing_said := proc() -> Result(Error) {
+    odd := image.exif(file("images/exif_odd.jpg"))? orelse return .{ .test = .failed };
+    try expect(is(odd.model, "X"&) and near(odd.focal_length, 50));
+    odd.model = null;
+    odd.focal_length = null;
+    try expect(same(odd, .{ }));
+    void := image.exif(file("images/exif_void.jpg"))? orelse return .{ .test = .failed };
+    try expect(same(void, .{ }));
+    // a leap second; and places as degrees alone or with minutes alone
+    short := image.exif(file("images/exif_short.jpg"))? orelse return .{ .test = .failed };
+    taken := short.taken? orelse return .{ .test = .failed };
+    try expect(taken.second == 60 and taken.offset == null and taken.moment() == null);
+    there := taken.moment_at(-5 * 3600);
+    try expect(there&.unix_seconds() == 1709269200);
+    place := short.place? orelse return .{ .test = .failed };
+    return expect(near(place.latitude, -33.5) and near(place.longitude, 151.5) and place.altitude == null and place.direction == null);
+};
+
+// A PNG is turned as browsers turn it, and so is what `info` says of it.
+test_turned_png := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    bytes := file("images/exif_turned.png");
+    pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    about := image.info(bytes).ok orelse return .{ .test = .failed };
+    try expect(pic.width == 16 and pic.height == 24 and about.width == 16 and about.height == 24 and about.orientation == 6);
+    for y: u32 in 0..24 {
+        // (row 15 of the file is the first column)
+        for x: u32 in 0..16 { try expect(pic&.at(x, y) == image.Rgba{ .r = u8.truncate(y * 10), .g = u8.truncate((15 - x) * 15), .b = 90, .a = 255 }) }
+    }
+    // the rows are the file's
+    d := image.png.open(a, bytes).ok orelse return .{ .test = .failed };
+    defer d mut&.drop();
+    return expect(d.width == 24 and d.orientation == 6);
+};
+
+ABOUT := image.Exif{
+    .taken = .{ .date = .{ .year = 2026, .month = 12, .day = 31 }, .hour = 17, .minute = 5, .second = 9, .nanosecond = 7_000_000, .offset = -12600 },
+    .make = "Nox"&,
+    .lens = "50 mm"&,
+    .exposure = 0.004,
+    .f_number = 1.8,
+    .iso = 640,
+    .compensation = -2.0 / 3.0,
+    .focal_length = 50.5,
+    .focal_length_35mm = 76,
+    .flash = false,
+    .place = image.Place{ .latitude = -33.856784, .longitude = -151.215297, .altitude = -12.5, .direction = 359.9 },
+    .artist = "A. Person"&,
+    .copyright = "© Müller"&,
+};
+
+alike := proc(a: ?f64, b: ?f64) -> bool {
+    return near(a, b? orelse return a == null);
+};
+
+text_alike := proc(a: ?*str, b: ?*str) -> bool {
+    return is(a, b? orelse return a == null);
+};
+
+same := proc(a: image.Exif, b: image.Exif) -> bool {
+    if !text_alike(a.make, b.make) or !text_alike(a.model, b.model) or !text_alike(a.lens, b.lens) or !text_alike(a.software, b.software) { return false }
+    if !text_alike(a.description, b.description) or !text_alike(a.artist, b.artist) or !text_alike(a.copyright, b.copyright) { return false }
+    if !alike(a.exposure, b.exposure) or !alike(a.f_number, b.f_number) or !alike(a.compensation, b.compensation) { return false }
+    if !alike(a.focal_length, b.focal_length) or !alike(a.focal_length_35mm, b.focal_length_35mm) { return false }
+    if a.iso != b.iso or a.flash != b.flash or a.taken != b.taken or a.orientation != b.orientation { return false }
+    p := a.place? orelse return b.place == null;
+    q := b.place? orelse return false;
+    return near(p.latitude, q.latitude) and near(p.longitude, q.longitude) and alike(p.altitude, q.altitude) and alike(p.direction, q.direction);
+};
+
+test_written := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    s := std.Stream.blocking();
+    pic := image.decode(a, file("images/exif_none.jpg")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    about := ABOUT;
+    for turn: in 0..2 {
+        jpeg := image.jpeg.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(jpeg);
+        png := image.png.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(png);
+        try expect(same(image.exif(jpeg)? orelse return .{ .test = .failed }, about));
+        try expect(same(image.exif(png)? orelse return .{ .test = .failed }, about));
+        for bytes: in [jpeg, png] {
+            back := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+            defer back mut&.drop(a);
+            try expect(back.width == 24 and back.height == 16);
+        }
+        if turn == 0 {
+            // (for `make_exif.py --check`)
+            try std.fs.write_file(s, "tests/images/out_exif.jpg"&, jpeg);
+            try std.fs.write_file(s, "tests/images/out_exif.png"&, png);
+        }
+        // then without the place, and with little
+        about = .{ .taken = ABOUT.taken, .orientation = 1 };
+    }
+    // the picture's orientation isn't written: it is upright
+    turned := image.exif(file("images/exif_turned.png"))? orelse return .{ .test = .failed };
+    try expect(turned.orientation == 6);
+    upright := image.decode(a, file("images/exif_turned.png")).ok orelse return .{ .test = .failed };
+    defer upright mut&.drop(a);
+    made := image.png.encode(a, upright&, .{ .exif = turned }).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    again := image.decode(a, made).ok orelse return .{ .test = .failed };
+    defer again mut&.drop(a);
+    try expect(again.width == 16 and again.height == 24 and image.exif(made)?.orientation == 1);
+    // more text than a JPEG has room for
+    long := try a.alloc(u8, 70_000);
+    defer a.free(long);
+    std.mem.set(long, 'x');
+    wordy := image.Exif{ .description = (*str).from(long) };
+    try expect(image.jpeg.encode(a, pic&, .{ .exif = wordy }) == .err);
+    kept := image.png.encode(a, pic&, .{ .exif = wordy }).ok orelse return .{ .test = .failed };
+    defer a.free(kept);
+    return expect(image.exif(kept)?.description?.len == 70_000);
+};
+
+// Fractions are the ones that cameras write.
+test_fractions := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.Image.new(a, 1, 1).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    for v: in [1.0 / 8000.0, 1.0 / 3.0, 0.3, 1.0, 2.5, 30.0, 4e9, 1e-30, 3.14159265358979, 1e300] {
+        about := image.Exif{ .exposure = v };
+        bytes := image.png.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(bytes);
+        back := (image.exif(bytes)? orelse return .{ .test = .failed }).exposure;
+        if v > 4e9 or v < 1e-9 { try expect(back == null) } else { try expect(std.math.abs(back? / v - 1) < 1e-12) }
+    }
+    return .ok;
+};
+
+test_out_of_memory := proc() -> Result(Error) {
+    all := std.testing.allocator;
+    pic := image.decode(all, file("images/exif_none.jpg")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(all);
+    about := ABOUT;
+    for turn: in 0..2 {
+        n: usize = 0;
+        while true {
+            few := std.heap.FailingAllocator.new(all, n);
+            a := few mut&.allocator();
+            made := image.jpeg.encode(a, pic&, .{ .exif = about }) if turn == 0 else image.png.encode(a, pic&, .{ .exif = about });
+            switch made {
+                .ok => bytes: do {
+                    a.free(bytes);
+                    break;
+                }
+                .err => e: do { try expect(e == .out_of_memory) }
+            }
+            n += 1;
+        }
+        try expect(n > 3);
+    }
+    return .ok;
+};

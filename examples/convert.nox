@@ -2,7 +2,11 @@
 //
 //     nox run examples/convert.nox -- photo.webp photo.png
 //     nox run examples/convert.nox -- photo.png small.jpg 640      (at most 640 pixels wide and high)
+//     nox run examples/convert.nox -- sky.hdr sky.png                (keeps 16 bits)
 //     nox run examples/convert.nox -- song.mp3 song.wav
+//
+// What a camera wrote beside a photo (when, with what and where it was
+// taken) goes into JPEGs and PNGs too.
 std := import("std.nox");
 using std.prelude;
 codec := import("../codec.nox");
@@ -33,6 +37,11 @@ main := proc() -> i32 {
             .ok => file: do { out = file }
             .err => e: do { return problem(to, e.describe()) }
         }
+    } else if args.len == 3 and image.info(bytes) == .ok and image.info(bytes).ok.bits > 8 and to.ends_with(".png"&) {
+        switch deep(a, bytes) {
+            .ok => file: do { out = file }
+            .err => e: do { return problem(from, e.describe()) }
+        }
     } else {
         side: u32 = u32.max;
         if args.len > 3 { side = u32.parse(args[3]*).ok orelse return problem(args[3]*, "it isn't a number of pixels"&) }
@@ -42,7 +51,7 @@ main := proc() -> i32 {
             .err => e: do { return problem(from, e.describe()) }
         }
         defer pic mut&.drop(a);
-        switch encode(a, pic&, to) {
+        switch encode(a, pic&, to, image.exif(bytes)) {
             .ok => file: do { out = file }
             .err => e: do { return problem(to, e.describe()) }
         }
@@ -53,10 +62,17 @@ main := proc() -> i32 {
     return 0;
 };
 
+// A PNG of all the bits that the file has.
+deep := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(image.ImageError, *mut []u8) {
+    pic := try image.decode_as(image.Rgba16, a, bytes);
+    defer pic mut&.drop(a);
+    return image.png.encode(a, pic&, .{ .exif = image.exif(bytes) });
+};
+
 // The picture in the format that the file's name asks for.
-encode := proc(a: std.mem.Allocator, pic: *image.Image, name: *[]u8) -> Result(image.ImageError, *mut []u8) {
-    if name.ends_with(".png"&) { return image.png.encode(a, pic) }
-    if name.ends_with(".jpg"&) or name.ends_with(".jpeg"&) { return image.jpeg.encode(a, pic) }
+encode := proc(a: std.mem.Allocator, pic: *image.Image, name: *[]u8, about: ?image.Exif) -> Result(image.ImageError, *mut []u8) {
+    if name.ends_with(".png"&) { return image.png.encode(a, pic, .{ .exif = about }) }
+    if name.ends_with(".jpg"&) or name.ends_with(".jpeg"&) { return image.jpeg.encode(a, pic, .{ .exif = about }) }
     if name.ends_with(".qoi"&) { return image.qoi.encode(a, pic) }
     if name.ends_with(".bmp"&) { return image.bmp.encode(a, pic) }
     if name.ends_with(".tga"&) { return image.tga.encode(a, pic) }

@@ -9,9 +9,12 @@ framing := import("frames.nox");
 headers := import("info.nox");
 vp8l := import("vp8l.nox");
 vp8 := import("vp8.nox");
+kinds := import("pixels.nox");
+colouring := import("colours.nox");
 
 export {
     decode,
+    decode_as,
     decode_frames,
     open,
     Decoder,
@@ -19,6 +22,7 @@ export {
 }
 
 Image := types.Image;
+ImageOf := types.ImageOf;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
 Limits := types.Limits;
@@ -151,6 +155,39 @@ decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(Imag
     return framing.only_first(d mut&);
 };
 
+// The same in other pixels: `image.decode_as`.
+decode_as := proc(T: type, a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
+    d := try open(a, bytes, limits);
+    defer d mut&.drop();
+    d.as_stored = true;
+    pic := try framing.only_first(d mut&);
+    defer pic mut&.drop(a);
+    if kinds.is_colour(T) {
+        tint := (try colours_of(a, d.file))? orelse return types.convert(T, a, pic&, limits);
+        defer a.destroy(tint);
+        out := try ImageOf(T).new(a, pic.width, pic.height, limits);
+        tint*&.turn(T, pic.pixels, out.pixels);
+        return out;
+    }
+    return types.convert(T, a, pic&, limits);
+};
+
+// What the colours of a still picture are, null for sRGB's: the ICC profile
+// is in a chunk before it, right after VP8X. (An animation's are taken as
+// sRGB.)
+colours_of := proc(a: Allocator, file: *[]u8) -> Result(ImageError, ?*mut colouring.Colours) {
+    at: usize = 12;
+    while chunk_at(file, at mut&)? => c: {
+        if c.kind.eq("VP8X"&) and c.body.len > 0 and c.body[0]* & 2 != 0 { break }
+        if c.kind.eq("ICCP"&) {
+            made := colouring.from_profile(a, c.body, false).ok orelse return .out_of_memory;
+            return .{ .ok = made };
+        }
+        if !c.kind.eq("VP8X"&) { break }
+    }
+    return .{ .ok = null };
+};
+
 // Every frame, each a picture of its own (one, for a file that isn't an
 // animation).
 decode_frames := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Animation) {
@@ -171,6 +208,7 @@ Decoder := struct {
     limits: Limits,
     canvas: Image,                  // the picture as it shows; none before a still one is read
     animated: bool,
+    as_stored: bool = false,        // a still picture's colours are left as the file has them
     place: usize = 12,              // the chunk to read next
     // the last frame: whether its area is cleared before the next is drawn,
     // whether it started from nothing, and where it was
@@ -243,6 +281,14 @@ Decoder.still := proc(this: *mut Self) -> Result(ImageError, ?Frame) {
     if this*.at > 0 { return .{ .ok = null } }
     coded := try find_picture(this*.file, 12);
     image := try picture(this*.a, coded.alpha, coded.colours, this*.limits);
+    if !this*.as_stored {
+        @failed defer image mut&.drop(this*.a);
+        if (try colours_of(this*.a, this*.file))? => tint: {
+            tint*&.apply(image.pixels);
+            this*.a.destroy(tint);
+        }
+        break @failed;
+    }
     this*.canvas mut&.drop(this*.a);
     this*.canvas = image;
     this*.width = image.width;

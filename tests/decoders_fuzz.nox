@@ -92,6 +92,9 @@ test_png := proc() -> Result(Error) {
         file("images/alpha_interlaced.png"),
         file("images/alpha16.png"),
         file("images/photo16.png"),
+        file("images/colours_linear.png"),
+        file("images/colours_palette.png"),
+        file("images/colours_pq.png"),
     ]& });
 };
 
@@ -106,6 +109,8 @@ test_jpeg := proc() -> Result(Error) {
         file("images/cmyk.jpg"),
         file("images/rotated.jpg"),
         file("images/cut_end.jpg"),
+        file("images/colours_p3.jpg"),
+        file("images/colours_grey.jpg"),
     ]&);
 };
 
@@ -116,6 +121,103 @@ test_jpeg_whole := proc() -> Result(Error) {
         file("images/restarts.jpg"),
         file("images/scans.jpg"),
     ]&);
+};
+
+// What can be read in one kind of pixels can be in all.
+test_kinds := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        bytes := try right_png(a, input) if image.format_of(input) == .png else try a.dupe(input);
+        defer a.free(bytes);
+        about := image.info(bytes).ok orelse return .ok;
+        if u64.from(about.width) * u64.from(about.height) > 1 << 20 { return .ok }
+        pic := image.decode(a, bytes);
+        reads := pic == .ok;
+        if reads { pic.ok mut&.drop(a) }
+        try in_kind(u8, a, bytes, reads);
+        try in_kind(u16, a, bytes, reads);
+        try in_kind([4]u8, a, bytes, reads);
+        try in_kind(image.Rgba16, a, bytes, reads);
+        return in_kind(image.RgbaFloat, a, bytes, reads);
+    }, .{ .name = "kinds"&, .max_len = 16384, .seeds = [
+        file("images/deep_rgb_key.png"),
+        file("images/deep_interlaced.png"),
+        file("images/two_bits_key.png"),
+        file("images/pal.png"),
+        file("images/photo_420.jpg"),
+        file("images/photo_420_progressive.jpg"),
+        file("images/flat.hdr"),
+        file("images/colours_p3.webp"),
+        file("images/colours_grey.jpg"),
+        file("images/colours_p3_deep.png"),
+    ]& });
+};
+
+// The input is the colour profile of a sound picture: whatever it says, the
+// picture can be read, and its light is made of numbers.
+test_profiles := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        for bytes: in [file("images/gray.jpg"), file("images/photo_420.jpg")] {
+            out := try a.alloc(u8, bytes.len + 18 + input.len);
+            defer a.free(out);
+            std.mem.copy(out, bytes[..2]);
+            std.mem.copy(out[2..], "\xff\xe2\x00\x00ICC_PROFILE\x00\x01\x01"&);
+            u16.truncate(16 + input.len).write(out[4..6], .big);
+            std.mem.copy(out[20..], input);
+            std.mem.copy(out[20 + input.len..], bytes[2..]);
+            light := image.decode_as(image.RgbaFloat, a, out).ok orelse return .{ .test = .failed };
+            defer light mut&.drop(a);
+            for p: in light.pixels {
+                for v: in [p*.r, p*.g, p*.b] { try std.testing.expect(v > -1e8 and v < 1e8) }
+            }
+            pic := image.decode(a, out).ok orelse return .{ .test = .failed };
+            pic mut&.drop(a);
+        }
+        return .ok;
+    }, .{ .name = "profiles"&, .max_len = 16384, .seeds = [
+        file("images/colours_p3.icc"),
+        file("images/colours_adobe.icc"),
+        file("images/colours_table.icc"),
+        file("images/colours_grey.icc"),
+    ]& });
+};
+
+in_kind := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, reads: bool) -> Result(Error) {
+    pic := image.decode_as(T, a, bytes);
+    if pic == .err { return std.testing.expect(!reads) }
+    pic.ok mut&.drop(a);
+    return std.testing.expect(reads);
+};
+
+// The input is a photo's EXIF data: what is read of it is the same once it
+// has been written and read again.
+test_exif := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        file := try a.alloc(u8, 20 + input.len);
+        defer a.free(file);
+        std.mem.copy(file, "RIFF\x00\x00\x00\x00WEBPEXIF"&);
+        u32.truncate(input.len).write(file[16..20], .little);
+        std.mem.copy(file[20..], input);
+        about := image.exif(file)? orelse return .ok;
+        pic := image.Image.new(a, 1, 1).ok orelse return .ok;
+        defer pic mut&.drop(a);
+        made := image.png.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(made);
+        back := image.exif(made)? orelse return .{ .test = .failed };
+        try std.testing.expect((back.taken == null) == (about.taken == null) and (back.place == null) == (about.place == null));
+        if about.taken? => t: { try std.testing.expect(back.taken?.date == t.date and back.taken?.nanosecond == t.nanosecond and back.taken?.offset == t.offset) }
+        if about.place? => p: { try std.testing.expect(std.math.abs(back.place?.latitude - p.latitude) < 1e-7 and std.math.abs(back.place?.longitude - p.longitude) < 1e-7) }
+        if about.make? => m: { try std.testing.expect(back.make?.eq(m)) }
+        if about.description? => m: { try std.testing.expect(back.description?.eq(m)) }
+        return std.testing.expect(back.flash == about.flash and (back.iso == null) == (about.iso == null));
+    }, .{ .name = "exif"&, .max_len = 4096, .seeds = [
+        file("images/exif.jpg")[30..],
+        file("images/exif_odd.jpg")[12..],
+        file("images/exif_void.jpg")[12..],
+        file("images/exif_short.jpg")[12..],
+    ]& });
 };
 
 // A file's frames one at a time, twice: as many again, and the same end.
@@ -164,6 +266,7 @@ test_webp := proc() -> Result(Error) {
         file("images/alpha_lossy.webp"),
         file("images/small_lossless.webp"),
         file("images/alpha_lossless.webp"),
+        file("images/colours_p3.webp"),
         file("images/anim_lossy.webp"),
         file("images/anim_lossless.webp"),
     ]&);

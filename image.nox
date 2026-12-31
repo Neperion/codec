@@ -7,6 +7,7 @@
 //     pic := try image.decode(a, bytes);        // the format from its first bytes
 //     defer pic mut&.drop(a);
 //     pic.pixels[y * pic.width + x]*            // an image.Rgba
+//     map := try image.decode_as(u16, a, bytes);    // or other pixels: here grey, 16 bits
 //     anim := try image.frames(a, bytes);       // or each frame in turn, for an animation
 std := import("std.nox");
 using std.prelude;
@@ -23,17 +24,27 @@ webp_codec := import("image/webp.nox");
 headers := import("image/info.nox");
 resizing := import("image/resize.nox");
 framing := import("image/frames.nox");
+exif_data := import("image/exif.nox");
 
 export {
     Image,
+    ImageOf,
     Rgba,
+    Rgba16,
+    RgbaFloat,
     ImageError,
     Format,
     Limits,
     decode,
+    decode_as,
+    convert,
     format_of,
     info,
     Info,
+    exif,
+    Exif,
+    Place,
+    Taken,
     resize,
     thumbnail,
     frames,
@@ -49,11 +60,14 @@ export {
     ico,
     hdr,
     webp,
-    FloatImage,
 }
 
 Image := types.Image;
+ImageOf := types.ImageOf;
 Rgba := types.Rgba;
+Rgba16 := types.Rgba16;
+RgbaFloat := types.RgbaFloat;
+convert := types.convert;
 ImageError := types.ImageError;
 Format := types.Format;
 Limits := types.Limits;
@@ -66,11 +80,13 @@ tga := tga_codec;
 ico := ico_codec;
 hdr := hdr_codec;
 webp := webp_codec;
-FloatImage := hdr_codec.FloatImage;
 Info := headers.Info;
 resize := resizing.resize;
 Frame := framing.Frame;
 Area := framing.Area;
+Exif := exif_data.Exif;
+Place := exif_data.Place;
+Taken := exif_data.Taken;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
@@ -106,7 +122,8 @@ format_of := proc(bytes: *[]u8) -> ?Format {
 };
 
 // Reads a picture in any format this library knows; `drop` it with the same
-// allocator.
+// allocator. Its colours are sRGB's: those of a file that says that its own are
+// others (a photo in Display P3 or Adobe RGB) are changed into them.
 decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     format := format_of(bytes)? orelse return .unknown_format;
     switch format {
@@ -122,6 +139,39 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Res
     }
 };
 
+// `decode` into another kind of pixels, which says how the picture is kept:
+//
+//     Rgba         8 bits of red, green, blue and opacity (`decode`)
+//     Rgba16       16 bits of each
+//     RgbaFloat    linear light, with what is brighter than white
+//     u8, u16      grey, of 8 or 16 bits
+//     [4]u8        four numbers that aren't a colour (a normal map); [4]u16
+//
+// What the file has more of is kept: all bits of a 16-bit PNG, all light of
+// an HDR picture. `info` says how many bits those are.
+//
+//     heights := try image.decode_as(u16, a, bytes);
+//     defer heights mut&.drop(a);
+//     heights&.at(x, y)                       // a u16
+decode_as := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
+    if T == Rgba {
+        return decode(a, bytes, limits);
+    } else {
+        format := format_of(bytes)? orelse return .unknown_format;
+        switch format {
+            .png do { return png.decode_as(T, a, bytes, limits) }
+            .jpeg do { return jpeg.decode_as(T, a, bytes, limits) }
+            .hdr do { return hdr.decode_as(T, a, bytes, limits) }
+            .webp do { return webp.decode_as(T, a, bytes, limits) }
+            else { }
+        }
+        // (all the others have 8 bits)
+        pic := try decode(a, bytes, limits);
+        defer pic mut&.drop(a);
+        return convert(T, a, pic&, limits);
+    }
+};
+
 // The size `decode` would give the picture, its format and its EXIF
 // orientation, from the file's first bytes: nothing is decoded or
 // allocated. The bytes may stop where the file goes on; `.truncated` then
@@ -130,6 +180,23 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Res
 info := proc(bytes: *[]u8) -> Result(ImageError, Info) {
     format := format_of(bytes)? orelse return .unknown_format;
     return headers.read(format, bytes);
+};
+
+// What the camera wrote beside the photo: when it was taken, with what, how
+// and where. Null for a file without such data (EXIF, in JPEG, PNG and WebP).
+// The texts in it are parts of `bytes`.
+//
+//     about := image.exif(bytes)? orelse return;
+//     about.model                             // "iPhone 15 Pro"
+//     about.taken                             // 2026-12-31 17:05:09, and the offset from UTC if it is known
+//     about.place                             // latitude and longitude in degrees
+//
+// A picture that is written says nothing of it unless `encode` is given it:
+//
+//     about.place = null;                     // (nobody needs to know where)
+//     file := try image.jpeg.encode(a, pic&, .{ .exif = about });
+exif := proc(bytes: *[]u8) -> ?Exif {
+    return exif_data.find(format_of(bytes)? orelse return null, bytes);
 };
 
 // The picture made small: at most `side` pixels wide and high, in its own

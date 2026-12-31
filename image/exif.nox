@@ -1,0 +1,651 @@
+// What a camera writes beside a photo: when, with what and where it was
+// taken. Read from JPEG, PNG and WebP, and written into JPEG and PNG.
+//
+// Kept is what has a name here. Anything else (makers' own notes, the small
+// preview) isn't, on purpose: notes break when they are moved, and a preview
+// still shows what was cut away from the picture.
+//
+// From EXIF 3.0 (CIPA DC-008) and TIFF 6.0, whose tables it uses.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+math := std.math;
+
+export {
+    Exif,
+    Place,
+    Taken,
+    find,
+    orientation_of,
+    pack,
+    upright,
+}
+
+ImageOf := types.ImageOf;
+ImageError := types.ImageError;
+Limits := types.Limits;
+
+Allocator := std.mem.Allocator;
+
+// What is known of a photo; null is what its file doesn't say. The texts are
+// parts of the file's bytes, not copies.
+Exif := struct {
+    taken: ?Taken = null,
+    make: ?*str = null,                 // the camera's: "Apple"
+    model: ?*str = null,                // "iPhone 15 Pro"
+    lens: ?*str = null,
+    exposure: ?f64 = null,              // seconds
+    f_number: ?f64 = null,              // 1.8 for f/1.8
+    iso: ?u32 = null,
+    compensation: ?f64 = null,          // brighter or darker than measured, in stops
+    focal_length: ?f64 = null,          // millimetres
+    focal_length_35mm: ?f64 = null,     // of a lens that sees as much on 35 mm film
+    flash: ?bool = null,                // whether it fired
+    place: ?Place = null,
+    description: ?*str = null,
+    artist: ?*str = null,
+    copyright: ?*str = null,
+    software: ?*str = null,
+    orientation: u8 = 1,                // 1 to 8: how the file has its pixels. `decode` turns a JPEG's and a PNG's; never written
+};
+
+// When, by the camera's clock. Many files don't say where that clock was: then
+// there is no `moment`, and only a person can know.
+Taken := struct {
+    date: std.time.Date,
+    hour: u8 = 0,
+    minute: u8 = 0,
+    second: u8 = 0,
+    nanosecond: u32 = 0,
+    offset: ?i32 = null,                // seconds east of UTC, if the file says
+};
+
+// The moment it was, null if the file doesn't say how the clock was set.
+Taken.moment := proc(self: Self) -> ?std.time.DateTime {
+    return self.moment_at(self.offset? orelse return null);
+};
+
+// The moment if the clock was `offset` seconds east of UTC (`zone.offset_at`
+// for a place's).
+Taken.moment_at := proc(self: Self, offset: i32) -> std.time.DateTime {
+    return .{ .date = self.date, .hour = self.hour, .minute = self.minute, .second = self.second, .nanosecond = self.nanosecond, .offset = offset };
+};
+
+// Where, in degrees: north and east are above 0, south and west below.
+Place := struct {
+    latitude: f64,
+    longitude: f64,
+    altitude: ?f64 = null,              // metres above the sea
+    direction: ?f64 = null,             // where the camera looked: 0 is north, 90 east
+};
+
+// ---- where files have it
+
+// What a file's EXIF data say, null if it has none.
+find := proc(format: types.Format, file: *[]u8) -> ?Exif {
+    b := data_of(format, file)? orelse return null;
+    if b.starts_with("Exif\x00\x00"&) { b = b[6..] }         // (JPEG's way to say it; some WebPs have it too)
+    return read(b);
+};
+
+data_of := proc(format: types.Format, file: *[]u8) -> ?*[]u8 {
+    if format == .jpeg {
+        at: usize = 2;
+        while at + 4 <= file.len and file[at]* == 0xff {
+            marker := file[at + 1]*;
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            if marker == 0xda or marker == 0xd9 { return null }
+            long := usize.from(u16.read(file[at + 2..at + 4], .big));
+            if long < 2 or long > file.len - at - 2 { return null }
+            body := file[at + 4..at + 2 + long];
+            if marker == 0xe1 and body.starts_with("Exif\x00\x00"&) { return body }
+            at += 2 + long;
+        }
+    } else if format == .png or format == .webp {
+        // chunks: PNG's length, kind, body, checksum; WebP's kind, length, body
+        png := format == .png;
+        at: usize = 8 if png else 12;
+        while file.len > at and file.len - at >= 8 {
+            long := usize.from(u32.read(file[at..at + 4], .big) if png else u32.read(file[at + 4..at + 8], .little));
+            kind := file[at + 4..at + 8] if png else file[at..at + 4];
+            at += 8;
+            if long > file.len - at { return null }
+            if kind.eq("eXIf"& if png else "EXIF"&) { return file[at..at + long] }
+            at += long + (4 if png else long & 1);
+        }
+    }
+    return null;
+};
+
+// ---- TIFF's tables: a tag, a kind, how many, and the values or where they are
+
+Tables := struct { b: *[]u8, little: bool };
+
+Entry := struct { tag: u32, kind: u32, count: usize, at: usize };
+
+// The tables of `b`, and where the first is.
+Tables.open := proc(b: *[]u8) -> ?(Self, usize) {
+    if b.len < 8 { return null }
+    little := b.starts_with("II*\x00"&);
+    if !little and !b.starts_with("MM\x00*"&) { return null }
+    this := Self{ .b = b, .little = little };
+    return (this, usize.from(this&.long(4)? orelse return null));
+};
+
+Tables.short := proc(this: *Self, at: usize) -> ?u32 {
+    if at > this*.b.len or this*.b.len - at < 2 { return null }
+    b := this*.b[at..at + 2];
+    return u32.from(u16.read(b, .little) if this*.little else u16.read(b, .big));
+};
+
+Tables.long := proc(this: *Self, at: usize) -> ?u32 {
+    if at > this*.b.len or this*.b.len - at < 4 { return null }
+    b := this*.b[at..at + 4];
+    return u32.read(b, .little) if this*.little else u32.read(b, .big);
+};
+
+// Entry `i` of the table at `table`, null after the last. One that lies
+// outside the data has no values.
+Tables.entry := proc(this: *Self, table: usize, i: usize) -> ?Entry {
+    if i >= usize.from(this.short(table)? orelse return null) { return null }
+    at := table + 2 + 12 * i;
+    count := usize.from(this.long(at + 4)? orelse return null);
+    place := usize.from(this.long(at + 8)? orelse return null);
+    e := Entry{ .tag = this.short(at)? orelse return null, .kind = this.short(at + 2)? orelse return null, .count = count, .at = at + 8 };
+    step := size_of(e.kind);
+    if step == 0 or count > this*.b.len / step { e.count = 0 } else if count * step > 4 {
+        if place > this*.b.len or this*.b.len - place < count * step { e.count = 0 } else { e.at = place }
+    }
+    return e;
+};
+
+// The bytes of one value of each of TIFF's kinds.
+size_of := proc(kind: u32) -> usize {
+    switch kind {
+        1, 2, 6, 7, 129 do { return 1 }
+        3, 8 do { return 2 }
+        4, 9, 11 do { return 4 }
+        5, 10, 12 do { return 8 }
+        else { return 0 }
+    }
+};
+
+// Value `i` as a number.
+Tables.number := proc(this: *Self, e: Entry, i: usize = 0) -> ?f64 {
+    if i >= e.count { return null }
+    at := e.at + i * size_of(e.kind);
+    switch e.kind {
+        1 do { return f64.from(this*.b[at]*) }
+        3 do { return f64.from(this.short(at)? orelse return null) }
+        4 do { return f64.from(this.long(at)? orelse return null) }
+        9 do { return f64.from(i32.bitcast(this.long(at)? orelse return null)) }
+        5, 10 do {
+            (over:, under:) = (this.long(at)? orelse return null, this.long(at + 4)? orelse return null);
+            if under == 0 { return null }
+            if e.kind == 5 { return f64.from(over) / f64.from(under) }
+            return f64.from(i32.bitcast(over)) / f64.from(i32.bitcast(under));
+        }
+        else { return null }
+    }
+};
+
+// One above 0: cameras write 0 for what they don't know.
+Tables.above := proc(this: *Self, e: Entry) -> ?f64 {
+    v := this.number(e)? orelse return null;
+    return v if v > 0 else null;
+};
+
+// The text without the blanks around it, null for none and for what isn't
+// UTF-8.
+Tables.text := proc(this: *Self, e: Entry) -> ?*str {
+    if e.kind != 2 and e.kind != 129 and e.kind != 7 { return null }
+    b := this*.b[e.at..e.at + e.count];
+    for c: in b, i: usize in 0.. {
+        if c* == 0 {
+            b = b[..i];
+            break;
+        }
+    }
+    while b.len > 0 and b[b.len - 1]* <= ' ' { b = b[..b.len - 1] }
+    while b.len > 0 and b[0]* <= ' ' { b = b[1..] }
+    if b.len == 0 { return null }
+    return (*str).parse(b).ok orelse null;
+};
+
+// Which way up the pixels are, 1 (upright) if it isn't said.
+orientation_of := proc(b: *[]u8) -> u8 {
+    (t:, table:) = Tables.open(b)? orelse return 1;
+    i: usize = 0;
+    while t&.entry(table, i)? => e: {
+        if e.tag == 0x0112 {
+            v := t&.number(e)? orelse 1;
+            return u8.from(v) if v >= 1 and v <= 8 else 1;
+        }
+        i += 1;
+    }
+    return 1;
+};
+
+read := proc(b: *[]u8) -> ?Exif {
+    (t:, first:) = Tables.open(b)? orelse return null;
+    out: Exif = .{ .orientation = orientation_of(b) };
+    camera: usize = 0;
+    where: usize = 0;
+    i: usize = 0;
+    while t&.entry(first, i)? => e: {
+        i += 1;
+        switch e.tag {
+            0x010e do { out.description = t&.text(e) }
+            0x010f do { out.make = t&.text(e) }
+            0x0110 do { out.model = t&.text(e) }
+            0x0131 do { out.software = t&.text(e) }
+            0x013b do { out.artist = t&.text(e) }
+            0x8298 do { out.copyright = t&.text(e) }
+            0x8769 do { camera = usize.from(t&.number(e)? orelse 0) }
+            0x8825 do { where = usize.from(t&.number(e)? orelse 0) }
+            else { }
+        }
+    }
+    if camera > 0 { t&.camera(camera, out mut&) }
+    if where > 0 { out.place = t&.place(where) }
+    return out;
+};
+
+Tables.camera := proc(this: *Self, table: usize, out: *mut Exif) {
+    day: ?*str = null;
+    part: ?*str = null;
+    offset: ?*str = null;
+    i: usize = 0;
+    while this.entry(table, i)? => e: {
+        i += 1;
+        switch e.tag {
+            0x829a do { out*.exposure = this.above(e) }
+            0x829d do { out*.f_number = this.above(e) }
+            0x8827 do {
+                if this.above(e)? => v: { out*.iso = u32.from(v) }
+            }
+            0x9003 do { day = this.text(e) }
+            0x9291 do { part = this.text(e) }
+            0x9011 do { offset = this.text(e) }
+            0x9204 do { out*.compensation = this.number(e) }
+            0x9209 do {
+                if this.number(e)? => v: { out*.flash = u32.from(math.abs(v)) & 1 == 1 }
+            }
+            0x920a do { out*.focal_length = this.above(e) }
+            0xa405 do { out*.focal_length_35mm = this.above(e) }
+            0xa434 do { out*.lens = this.text(e) }
+            else { }
+        }
+    }
+    taken := taken_at(day? orelse return)? orelse return;
+    if part? => p: {
+        // (the digits after the point)
+        unit: u32 = 100_000_000;
+        for c: in std.mem.bytes_of(p) {
+            if c* < '0' or c* > '9' { break }
+            taken.nanosecond += u32.from(c* - '0') * unit;
+            unit /= 10;
+        }
+    }
+    if offset? => o: { taken.offset = offset_of(o) }
+    out*.taken = taken;
+};
+
+// "2026:12:31 17:05:09" (some write other marks between the numbers).
+taken_at := proc(b: *[]u8) -> ?Taken {
+    if b.len < 19 { return null }
+    year := digits(b[0..4])? orelse return null;
+    out: Taken = .{ .date = .{ .year = i32.from(year), .month = 0, .day = 0 } };
+    out.date.month = u8.from(digits(b[5..7])? orelse return null);
+    out.date.day = u8.from(digits(b[8..10])? orelse return null);
+    out.hour = u8.from(digits(b[11..13])? orelse return null);
+    out.minute = u8.from(digits(b[14..16])? orelse return null);
+    out.second = u8.from(digits(b[17..19])? orelse return null);
+    // (a clock that was never set says 0000:00:00)
+    if year == 0 or !out.date&.is_valid() or out.hour > 23 or out.minute > 59 or out.second > 60 { return null }
+    return out;
+};
+
+// "+01:00", "-03:30" or "Z".
+offset_of := proc(b: *[]u8) -> ?i32 {
+    if b.eq("Z"&) { return 0 }
+    if b.len != 6 or b[0]* != '+' and b[0]* != '-' { return null }
+    hours := digits(b[1..3])? orelse return null;
+    minutes := digits(b[4..6])? orelse return null;
+    if hours > 23 or minutes > 59 { return null }
+    s := i32.from(hours * 3600 + minutes * 60);
+    return -s if b[0]* == '-' else s;
+};
+
+digits := proc(b: *[]u8) -> ?u32 {
+    v: u32 = 0;
+    for c: in b {
+        if c* < '0' or c* > '9' { return null }
+        v = v * 10 + u32.from(c* - '0');
+    }
+    return v;
+};
+
+Tables.place := proc(this: *Self, table: usize) -> ?Place {
+    latitude: ?f64 = null;
+    longitude: ?f64 = null;
+    altitude: ?f64 = null;
+    direction: ?f64 = null;
+    south := false;
+    west := false;
+    below := false;
+    i: usize = 0;
+    while this.entry(table, i)? => e: {
+        i += 1;
+        switch e.tag {
+            1 do { south = this.is_letter(e, 'S') }
+            2 do { latitude = this.degrees(e) }
+            3 do { west = this.is_letter(e, 'W') }
+            4 do { longitude = this.degrees(e) }
+            5 do { below = this.number(e)? orelse 0 == 1 }
+            6 do { altitude = this.number(e) }
+            9 do {
+                // (V: the receiver had no place yet)
+                if this.is_letter(e, 'V') { return null }
+            }
+            17 do { direction = this.number(e) }
+            else { }
+        }
+    }
+    out := Place{ .latitude = latitude? orelse return null, .longitude = longitude? orelse return null, .altitude = altitude, .direction = direction };
+    if math.abs(out.latitude) > 90 or math.abs(out.longitude) > 180 { return null }
+    if south { out.latitude = -out.latitude }
+    if west { out.longitude = -out.longitude }
+    if below {
+        if altitude? => m: { out.altitude = -m }
+    }
+    return out;
+};
+
+Tables.is_letter := proc(this: *Self, e: Entry, letter: u8) -> bool {
+    return e.count > 0 and this*.b[e.at]* == letter;
+};
+
+// Degrees, minutes and seconds, the last of which may be missing.
+Tables.degrees := proc(this: *Self, e: Entry) -> ?f64 {
+    whole := this.number(e, 0)? orelse return null;
+    return whole + (this.number(e, 1)? orelse 0.0) / 60.0 + (this.number(e, 2)? orelse 0.0) / 3600.0;
+};
+
+// ---- the picture
+
+with T: type {
+    // The picture turned upright from the orientations 2 to 8 (mirrored,
+    // rotated, both). The one given is dropped, also when memory runs out.
+    upright := proc(a: Allocator, image: ImageOf(T), orientation: u8, limits: Limits) -> Result(ImageError, ImageOf(T)) {
+        if orientation <= 1 or orientation > 8 { return image }
+        w := image.width;
+        h := image.height;
+        swap := orientation >= 5;
+        copy := image;
+        out := ImageOf(T).new(a, h if swap else w, w if swap else h, limits).ok orelse return dropped(a, copy mut&);
+        for y: in 0..h {
+            for x: in 0..w {
+                // where pixel (x, y) of the stored picture goes
+                nx: u32 = x;
+                ny: u32 = y;
+                switch orientation {
+                    2 do { nx = w - 1 - x }
+                    3 do {
+                        nx = w - 1 - x;
+                        ny = h - 1 - y;
+                    }
+                    4 do { ny = h - 1 - y }
+                    5 do {
+                        nx = y;
+                        ny = x;
+                    }
+                    6 do {
+                        nx = h - 1 - y;
+                        ny = x;
+                    }
+                    7 do {
+                        nx = h - 1 - y;
+                        ny = w - 1 - x;
+                    }
+                    8 do {
+                        nx = y;
+                        ny = w - 1 - x;
+                    }
+                    else { }
+                }
+                out.pixels[usize.from(ny) * usize.from(out.width) + usize.from(nx)]* = image.pixels[usize.from(y) * usize.from(w) + usize.from(x)]*;
+            }
+        }
+        copy mut&.drop(a);
+        return out;
+    };
+
+    dropped := proc(a: Allocator, image: *mut ImageOf(T)) -> ImageError {
+        image.drop(a);
+        return .out_of_memory;
+    };
+}
+
+// ---- writing
+
+// An entry to write: its values as they come in the file.
+Field := struct { tag: u16, kind: u16, count: u32, b: *[]u8 };
+
+// One table and what it points to, put together in `out`.
+Writer := struct {
+    a: Allocator,
+    out: std.List(u8) = .{ },
+    fields: [16]Field = undefined,
+    count: usize = 0,
+    room: [160]u8 = undefined,          // the numbers of its fields
+    used: usize = 0,
+};
+
+Writer.add := proc(this: *mut Self, tag: u16, kind: u16, count: usize, b: *[]u8) {
+    this*.fields[this*.count] = .{ .tag = tag, .kind = kind, .count = u32.from(count), .b = b };
+    this*.count += 1;
+};
+
+// `long` more bytes for numbers.
+Writer.take := proc(this: *mut Self, long: usize) -> *mut []u8 {
+    b := this*.room mut&[this*.used..this*.used + long];
+    this*.used += long;
+    return b;
+};
+
+Writer.text := proc(this: *mut Self, tag: u16, text: ?*str) {
+    // (its 0 at the end is written by `table`)
+    if text? => t: { this.add(tag, 2, t.len + 1, t) }
+};
+
+Writer.short := proc(this: *mut Self, tag: u16, v: u32) {
+    b := this.take(2);
+    u16.truncate(std.math.min(v, 65535)).write(b, .big);
+    this.add(tag, 3, 1, b);
+};
+
+Writer.long := proc(this: *mut Self, tag: u16, v: usize) {
+    b := this.take(4);
+    u32.from(v).write(b, .big);
+    this.add(tag, 4, 1, b);
+};
+
+// Fractions, those of `signed` ones with a sign.
+Writer.fractions := proc(this: *mut Self, tag: u16, values: *[]f64, signed: bool = false) {
+    b := this.take(8 * values.len);
+    for v: in values, i: usize in 0.. {
+        (over:, under:) = fraction(math.abs(v*));
+        if v* < 0 { over = u32.wrapping.sub(0, over) }
+        over.write(b[8 * i..8 * i + 4], .big);
+        under.write(b[8 * i + 4..8 * i + 8], .big);
+    }
+    this.add(tag, 10 if signed else 5, values.len, b);
+};
+
+// Writes the table, then the values that have no room in it. `next` more
+// bytes come after them.
+Writer.table := proc(this: *mut Self) -> Result(std.mem.AllocError) {
+    at := this*.out.elems.len + 2 + 12 * this*.count + 4;           // where the next value goes
+    head: [12]u8 = undefined;
+    u16.truncate(this*.count).write(head mut&[0..2], .big);
+    try this*.out mut&.extend(this*.a, head&[0..2]);
+    for f: in this*.fields&[..this*.count] {
+        long := usize.from(f*.count) * size_of(u32.from(f*.kind));
+        f*.tag.write(head mut&[0..2], .big);
+        f*.kind.write(head mut&[2..4], .big);
+        f*.count.write(head mut&[4..8], .big);
+        std.mem.set(head mut&[8..], 0);
+        if long <= 4 { std.mem.copy(head mut&[8..], f*.b) } else {
+            u32.from(at).write(head mut&[8..12], .big);
+            at += long + (long & 1);
+        }
+        try this*.out mut&.extend(this*.a, head&);
+    }
+    try this*.out mut&.extend(this*.a, [0, 0, 0, 0]&);        // (no other table follows)
+    for f: in this*.fields&[..this*.count] {
+        long := usize.from(f*.count) * size_of(u32.from(f*.kind));
+        if long <= 4 { continue }
+        try this*.out mut&.extend(this*.a, f*.b);
+        // a text's 0, and one more to an even place
+        some: [2]u8 = [0, 0];
+        try this*.out mut&.extend(this*.a, some&[..long + (long & 1) - f*.b.len]);
+    }
+    this*.count = 0;
+    this*.used = 0;
+    return .ok;
+};
+
+// How long the table of the fields so far is, with its values.
+Writer.size := proc(this: *Self) -> usize {
+    n := 2 + 12 * this*.count + 4;
+    for f: in this*.fields&[..this*.count] {
+        long := usize.from(f*.count) * size_of(u32.from(f*.kind));
+        if long > 4 { n += long + (long & 1) }
+    }
+    return n;
+};
+
+// The nearest fraction that has room in a file: 1/250 for 0.004.
+fraction := proc(x: f64) -> (u32, u32) {
+    if !(x <= 4e9) { return (0, 0) }                               // (which says: not known)
+    if x > 0 and x < 1e-9 { return (0, 1) }
+    // (its continued fraction, until it is as near as a f64 tells)
+    (n0:, d0:, n1:, d1:) = (0.0, 1.0, 1.0, 0.0);
+    rest := x;
+    while true {
+        whole := math.floor(rest);
+        n := whole * n1 + n0;
+        d := whole * d1 + d0;
+        if n > 4e9 or d > 4e9 { break }
+        (n0, d0, n1, d1) = (n1, d1, n, d);
+        if math.abs(n / d - x) <= 1e-12 * x { break }
+        rest = 1 / (rest - whole);
+    }
+    return (u32.from(n1), u32.from(d1));
+};
+
+// The EXIF data that say what `about` does, for a file whose picture is upright.
+pack := proc(a: Allocator, about: *Exif) -> Result(std.mem.AllocError, *mut []u8) {
+    w := Writer{ .a = a };
+    @failed defer w.out mut&.drop(a);
+    try w.out mut&.extend(a, "MM\x00*\x00\x00\x00\x08"&);
+    // the first table: texts, and where the other two are (its last two
+    // fields, whose places are known once it is complete)
+    w mut&.text(0x010e, about*.description);
+    w mut&.text(0x010f, about*.make);
+    w mut&.text(0x0110, about*.model);
+    w mut&.text(0x0131, about*.software);
+    w mut&.text(0x013b, about*.artist);
+    w mut&.text(0x8298, about*.copyright);
+    w mut&.long(0x8769, 0);
+    if about*.place != null { w mut&.long(0x8825, 0) }
+    camera := 8 + w&.size();
+    u32.from(camera).write(w.room mut&[0..4], .big);
+    second := w.out.elems.len + 2 + 12 * (w.count - 1) + 8;         // (where the place's table is said)
+    try w mut&.table();
+
+    // the camera's, in the order of their tags
+    if about*.exposure? => v: { w mut&.fractions(0x829a, [v]&) }
+    if about*.f_number? => v: { w mut&.fractions(0x829d, [v]&) }
+    if about*.iso? => v: { w mut&.short(0x8827, v) }
+    w mut&.add(0x9000, 7, 4, "0232"&);
+    day: [20]u8 = undefined;
+    offset: [6]u8 = undefined;
+    part: [9]u8 = undefined;
+    if about*.taken? => t: {
+        put(day mut&[0..4], u32.from(math.clamp(t.date.year, 0, 9999)));
+        put(day mut&[5..7], u32.from(t.date.month));
+        put(day mut&[8..10], u32.from(t.date.day));
+        put(day mut&[11..13], u32.from(t.hour));
+        put(day mut&[14..16], u32.from(t.minute));
+        put(day mut&[17..19], u32.from(t.second));
+        day[4] = ':';
+        day[7] = ':';
+        day[10] = ' ';
+        day[13] = ':';
+        day[16] = ':';
+        w mut&.add(0x9003, 2, 20, day&[..19]);
+        if t.offset? => o: {
+            offset[0] = '-' if o < 0 else '+';
+            minutes := u32.from(math.abs(o)) / 60;
+            put(offset mut&[1..3], minutes / 60);
+            put(offset mut&[4..6], minutes % 60);
+            offset[3] = ':';
+            w mut&.add(0x9011, 2, 7, offset&);
+        }
+    }
+    if about*.compensation? => v: { w mut&.fractions(0x9204, [v]&, true) }
+    if about*.flash? => v: { w mut&.short(0x9209, 1 if v else 0) }
+    if about*.focal_length? => v: { w mut&.fractions(0x920a, [v]&) }
+    if about*.taken? => t: {
+        if t.nanosecond > 0 {
+            put(part mut&, t.nanosecond);
+            w mut&.add(0x9291, 2, 10, part&);
+        }
+    }
+    if about*.focal_length_35mm? => v: { w mut&.short(0xa405, u32.from(math.clamp(math.round(v), 0, 65535))) }
+    w mut&.text(0xa434, about*.lens);
+    try w mut&.table();
+
+    if about*.place? => p: {
+        u32.from(w.out.elems.len).write(w.out.elems[second..second + 4], .big);
+        w mut&.add(0, 1, 4, [2, 3, 0, 0]&);
+        w mut&.add(1, 2, 2, "S"& if p.latitude < 0 else "N"&);
+        w mut&.angle(2, p.latitude);
+        w mut&.add(3, 2, 2, "W"& if p.longitude < 0 else "E"&);
+        w mut&.angle(4, p.longitude);
+        if p.altitude? => m: {
+            w mut&.add(5, 1, 1, [1]& if m < 0 else [0]&);
+            w mut&.fractions(6, [math.abs(m)]&);
+        }
+        if p.direction? => d: {
+            w mut&.add(16, 2, 2, "T"&);                             // (from the true north)
+            w mut&.fractions(17, [d]&);
+        }
+        try w mut&.table();
+    }
+    made := try w.out mut&.to_owned_slice(a);
+    break @failed;
+    return made;
+};
+
+// `v` in as many digits as `b` is long.
+put := proc(b: *mut []u8, v: u32) {
+    rest := v;
+    for k: usize in 0..b.len {
+        b[b.len - 1 - k]* = '0' + u8.truncate(rest % 10);
+        rest /= 10;
+    }
+};
+
+// Degrees, minutes and seconds, to 3 mm on the ground.
+Writer.angle := proc(this: *mut Self, tag: u16, degrees: f64) {
+    all := math.round(math.abs(degrees) * 3600.0 * 10000.0);
+    whole := math.floor(all / 36e6);
+    minutes := math.floor((all - whole * 36e6) / 6e5);
+    this.fractions(tag, [whole, minutes, (all - whole * 36e6 - minutes * 6e5) / 10000.0]&);
+};

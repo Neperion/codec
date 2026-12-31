@@ -144,7 +144,7 @@ test_writing_runs_out := proc() -> Result(Error) {
     n: usize = 0;
     clip := sound.decode(a, file("sounds/stereo8.wav")).ok orelse return .{ .test = .failed };
     defer clip mut&.drop(a);
-    sky := image.hdr.decode_float(a, file("images/flat.hdr")).ok orelse return .{ .test = .failed };
+    sky := image.decode_as(image.RgbaFloat, a, file("images/flat.hdr")).ok orelse return .{ .test = .failed };
     defer sky mut&.drop(a);
     for format: usize in 0..8 {
         n = 0;
@@ -159,7 +159,7 @@ test_writing_runs_out := proc() -> Result(Error) {
                 3 do { made = image.bmp.encode(f, pic&) }
                 4 do { made = image.tga.encode(f, pic&) }
                 5 do { made = image.ico.encode_cursor(f, pic&, 1, 2) }
-                6 do { made = image.hdr.encode_float(f, sky&) }
+                6 do { made = image.hdr.encode(f, sky&) }
                 else {
                     switch sound.wav.encode(f, clip&, .pcm16) {
                         .ok => bytes: do { made = bytes }
@@ -500,8 +500,9 @@ test_png_by_rows := proc() -> Result(Error) {
         for p: in pixels, q: in back.pixels {
             want := p;
             if k < 2 {
-                want.g = p.r;
-                want.b = p.r;
+                want.r = u8.truncate((u32.from(p.r) * 19595 + u32.from(p.g) * 38470 + u32.from(p.b) * 7471 + 32768) >> 16);
+                want.g = want.r;
+                want.b = want.r;
             }
             if k % 2 == 0 { want.a = 255 }
             try expect(want == q*);

@@ -1,0 +1,361 @@
+// What a file says of its colours, and how they become sRGB: which light its
+// red, green and blue are (their primaries), and how much of it each number is
+// (their curves). From an ICC profile (JPEG, PNG, WebP), or PNG's own chunks
+// (cICP, sRGB, gAMA, cHRM).
+//
+// Read are the profiles that say it with three colours and three curves, or
+// one for grey: what cameras, phones and screens have. Those that are tables of
+// colours (printers' and most of CMYK) aren't, and a picture with one is taken
+// as it is, as it is with a profile that makes no sense.
+//
+// From the ICC's specification (ICC.1:2022), PNG's third edition and ITU-T
+// H.273 (cICP's numbers).
+std := import("std.nox");
+using std.prelude;
+kinds := import("pixels.nox");
+math := std.math;
+
+export {
+    Colours,
+    from_profile,
+    from_primaries,
+    from_numbers,
+}
+
+Rgba := kinds.Rgba;
+RgbaFloat := kinds.RgbaFloat;
+V := Vec(4, f32);
+
+// Rows of three.
+Matrix := [3][3]f64;
+
+STEPS: usize = 1024;
+
+// How a file's numbers become the light of sRGB's red, green and blue.
+Colours := struct {
+    to: [3]V,                           // what one of each of the file's is of sRGB's
+    curves: [3][STEPS + 1]f32,          // a number, 0 to 1, as light
+    bytes: [3][256]V,                   // what of sRGB's light a number of 8 bits is
+    shown: [LIGHTS + 1]u8,              // light, 0 to 1, as sRGB's 8 bits
+};
+
+// Enough steps for the darkest: there one is a fifth of a level.
+LIGHTS: usize = 16384;
+
+// ---- colours by their numbers
+
+// The light of sRGB's red, green and blue as an ICC profile writes it: XYZ, a
+// column each, its white being D50.
+SRGB: Matrix = placed(BT709)?;
+
+TO_SRGB: Matrix = inverse(SRGB)?;
+
+D50: [3]f64 = [0.9642, 1.0, 0.8249];
+
+// From XYZ to what the eye's three kinds of cones see, by Bradford.
+CONES: Matrix = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+
+product := proc(a: Matrix, b: Matrix) -> Matrix {
+    out: Matrix = undefined;
+    for i: usize in 0..3 {
+        for k: usize in 0..3 { out[i][k] = a[i][0] * b[0][k] + a[i][1] * b[1][k] + a[i][2] * b[2][k] }
+    }
+    return out;
+};
+
+times := proc(m: Matrix, v: [3]f64) -> [3]f64 {
+    out: [3]f64 = undefined;
+    for i: usize in 0..3 { out[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] }
+    return out;
+};
+
+// Null for a matrix that has none, or has something that is no number.
+inverse := proc(m: Matrix) -> ?Matrix {
+    out: Matrix = undefined;
+    for i: usize in 0..3 {
+        for k: usize in 0..3 {
+            a := m[(k + 1) % 3][(i + 1) % 3] * m[(k + 2) % 3][(i + 2) % 3];
+            out[i][k] = a - m[(k + 1) % 3][(i + 2) % 3] * m[(k + 2) % 3][(i + 1) % 3];
+        }
+    }
+    all := m[0][0] * out[0][0] + m[0][1] * out[1][0] + m[0][2] * out[2][0];
+    if !(math.abs(all) > 1e-9) or !(math.abs(all) < 1e9) { return null }
+    for i: usize in 0..3 {
+        for k: usize in 0..3 { out[i][k] /= all }
+    }
+    return out;
+};
+
+// The light of three colours that are given by where they and their white
+// are in the CIE's diagram (x and y of red, green, blue, white), as XYZ, the
+// white being D50. Null for places that make no colours.
+placed := proc(at: [4][2]f64) -> ?Matrix {
+    m: Matrix = undefined;
+    for p: in at&[..3], k: usize in 0.. {
+        if !(p*[1] > 1e-4) { return null }
+        m[0][k] = p*[0] / p*[1];
+        m[1][k] = 1;
+        m[2][k] = (1 - p*[0] - p*[1]) / p*[1];
+    }
+    if !(at[3][1] > 1e-4) { return null }
+    white := [at[3][0] / at[3][1], 1.0, (1 - at[3][0] - at[3][1]) / at[3][1]];
+    // as much of each as makes the white
+    much := times(inverse(m)? orelse return null, white);
+    for i: usize in 0..3 {
+        for k: usize in 0..3 { m[i][k] *= much[k] }
+    }
+    // and all of it seen in the other white
+    from := times(CONES, white);
+    to := times(CONES, D50);
+    change: Matrix = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for i: usize in 0..3 {
+        if !(from[i] > 1e-6) { return null }
+        change[i][i] = to[i] / from[i];
+    }
+    return product(product(inverse(CONES)? orelse return null, product(change, CONES)), m);
+};
+
+// ---- curves
+
+// What a curve makes of 0 to 1.
+Curve := union {
+    srgb:,
+    power: f64,
+    pq:,                                // SMPTE ST 2084: 1 is 203 candela, the white of BT.2408
+    of: *[]u8,                          // a profile's element
+};
+
+Curve.at := proc(self: Self, x: f64) -> ?f64 {
+    switch self {
+        .srgb do { return x / 12.92 if x <= 0.04045 else math.pow((x + 0.055) / 1.055, 2.4) }
+        .power => g: do { return math.pow(x, g) }
+        .pq do {
+            p := math.pow(x, 1.0 / 78.84375);
+            return math.pow(math.max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) * (10000.0 / 203.0);
+        }
+        .of => bytes: do { return shape(bytes, x) }
+    }
+};
+
+// How many numbers a curve of each kind of `para` has.
+SAYS: [5]usize = [1, 3, 4, 5, 7];
+
+// What the element `c`, a `curv` or a `para`, makes of `x`. Null: it is neither.
+shape := proc(c: *[]u8, x: f64) -> ?f64 {
+    if c.starts_with("curv"&) {
+        count := usize.from(big32(c, 8)? orelse return null);
+        if count == 0 { return x }
+        if count == 1 { return math.pow(x, f64.from(big16(c, 12)? orelse return null) / 256.0) }
+        if count > c.len / 2 { return null }
+        place := x * f64.from(count - 1);
+        k := math.min(usize.from(place), count - 2);
+        part := place - f64.from(k);
+        here := f64.from(big16(c, 12 + 2 * k)? orelse return null);
+        next := f64.from(big16(c, 14 + 2 * k)? orelse return null);
+        return (here * (1 - part) + next * part) / 65535.0;
+    }
+    if !c.starts_with("para"&) { return null }
+    kind := big16(c, 8)? orelse return null;
+    if kind > 4 { return null }
+    p: [7]f64 = [1, 1, 0, 0, 0, 0, 0];                          // g, a, b, c, d, e, f
+    for v: in p mut&[..SAYS[usize.from(kind)]], k: usize in 0.. { v* = fixed(c, 12 + 4 * k)? orelse return null }
+    more := p[3] if kind == 2 else p[5];                        // (what is added)
+    low := p[1] * x + p[2] < 0 if kind < 3 else x < p[4];
+    y := more;
+    if !low { y += math.pow(math.max(p[1] * x + p[2], 0.0), p[0]) } else if kind > 2 { y = p[3] * x + p[6] }
+    return y if y >= -1 and y <= 1e4 else null;
+};
+
+// ---- putting them together
+
+// Nothing (`.ok` null) for colours that are sRGB's own, or that make no sense.
+Made := Result(std.mem.AllocError, ?*mut Colours);
+
+// `there`: the light of the file's colours, as `SRGB` has it.
+make := proc(a: std.mem.Allocator, there: Matrix, curves: [3]Curve) -> Made {
+    to := product(TO_SRGB, there);
+    // sRGB with the errors of 16 bits, as most profiles are
+    own := true;
+    for i: usize in 0..3 {
+        for k: usize in 0..3 {
+            most: f64 = 1 if i == k else 0;
+            own = own and math.abs(to[i][k] - most) < 0.002;
+            if !(math.abs(to[i][k]) < 1e3) { return .{ .ok = null } }
+        }
+    }
+    for c: in curves {
+        for k: u32 in 0..33 {
+            x := f64.from(k) / 32.0;
+            light := c.at(x)? orelse return .{ .ok = null };
+            usual := Curve.at(.srgb, x)?;
+            // (half of one of the 255 steps there)
+            own = own and math.abs(light - usual) < 0.0002 + 0.004 * usual;
+        }
+    }
+    if own { return .{ .ok = null } }
+    made := try a.create(Colours);
+    for k: usize in 0..3 {
+        made*.to[k] = V.from([f32.from(to[0][k]), f32.from(to[1][k]), f32.from(to[2][k]), 0]);
+        for v: in made*.curves[k] mut&, i: u32 in 0.. { v* = f32.from(curves[k].at(f64.from(i) / f64.from(STEPS))? orelse 0) }
+        for v: in made*.bytes[k] mut&, i: u32 in 0.. { v* = made*.to[k] * f32.from(curves[k].at(f64.from(i) / 255.0)? orelse 0) }
+    }
+    for v: in made*.shown mut&, i: u32 in 0.. {
+        l := f32.from(i) / f32.from(LIGHTS);
+        v* = kinds.to(Rgba, RgbaFloat{ .r = l, .g = l, .b = l, .a = 1 }).r;
+    }
+    return .{ .ok = made };
+};
+
+// From an ICC profile. `grey`: it is of a picture without colours.
+from_profile := proc(a: std.mem.Allocator, b: *[]u8, grey: bool) -> Made {
+    nothing: Made = .{ .ok = null };
+    if b.len < 132 or !b[36..40].eq("acsp"&) { return nothing }
+    if b[16..20].eq("GRAY"&) {
+        if !grey { return nothing }
+        c := element(b, "kTRC"&)? orelse return nothing;
+        return make(a, SRGB, [.{ .of = c }, .{ .of = c }, .{ .of = c }]);
+    }
+    if !b[16..20].eq("RGB "&) or !b[20..24].eq("XYZ "&) { return nothing }
+    m: Matrix = undefined;
+    for name: in ["rXYZ"&, "gXYZ"&, "bXYZ"&], k: usize in 0.. {
+        t := element(b, name)? orelse return nothing;
+        if !t.starts_with("XYZ "&) { return nothing }
+        for i: usize in 0..3 { m[i][k] = fixed(t, 8 + 4 * i)? orelse return nothing }
+    }
+    red := element(b, "rTRC"&)? orelse return nothing;
+    green := element(b, "gTRC"&)? orelse return nothing;
+    blue := element(b, "bTRC"&)? orelse return nothing;
+    return make(a, m, [.{ .of = red }, .{ .of = green }, .{ .of = blue }]);
+};
+
+// PNG's gAMA and cHRM: the numbers are light to the power of `gamma`, of
+// colours `at` these places (sRGB's own when it doesn't say).
+from_primaries := proc(a: std.mem.Allocator, gamma: ?f64, at: ?[4][2]f64) -> Made {
+    m := SRGB;
+    if at? => p: { m = placed(p)? orelse return .{ .ok = null } }
+    curve: Curve = .srgb;
+    if gamma? => g: {
+        if !(g > 0.01) or !(g < 100) { return .{ .ok = null } }
+        // 1 / 2.2 stands for sRGB's curve in the files of nearly every
+        // program: libpng takes what is within a twentieth of it as that
+        if math.abs(g * 2.2 - 1) > 0.05 { curve = .{ .power = 1 / g } }
+    }
+    return make(a, m, [curve, curve, curve]);
+};
+
+BT709 := [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06], [0.3127, 0.3290]];
+BT601_625 := [[0.64, 0.33], [0.29, 0.60], [0.15, 0.06], [0.3127, 0.3290]];
+BT601_525 := [[0.63, 0.34], [0.31, 0.595], [0.155, 0.07], [0.3127, 0.3290]];
+BT2020 := [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046], [0.3127, 0.3290]];
+DCI_P3 := [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.314, 0.351]];
+DISPLAY_P3 := [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.3290]];
+
+// PNG's cICP: H.273's numbers for the colours and the curve. Null twice for
+// the ones this doesn't know: the file's other chunks may say more.
+from_numbers := proc(a: std.mem.Allocator, colours: u8, curve: u8) -> Result(std.mem.AllocError, ?Known) {
+    at: [4][2]f64 = undefined;
+    switch colours {
+        1 do { at = BT709 }
+        5 do { at = BT601_625 }
+        6, 7 do { at = BT601_525 }
+        9 do { at = BT2020 }
+        11 do { at = DCI_P3 }
+        12 do { at = DISPLAY_P3 }
+        else { return .{ .ok = null } }
+    }
+    c: Curve = .srgb;
+    switch curve {
+        1, 6, 13, 14, 15 do { }                 // (video's own curve is shown as sRGB's by browsers)
+        4 do { c = .{ .power = 2.2 } }
+        5 do { c = .{ .power = 2.8 } }
+        8 do { c = .{ .power = 1 } }
+        16 do { c = .pq }
+        else { return .{ .ok = null } }
+    }
+    m := SRGB if colours == 1 else placed(at)?;
+    return Known{ .colours = try make(a, m, [c, c, c]) };
+};
+
+Known := struct { colours: ?*mut Colours };
+
+// ---- the pixels
+
+with S: type {
+    // The pixels of `from` as sRGB's, in the kind that `out` has.
+    Colours.turn := proc(this: *Self, T: type, from: *[]S, out: *mut []T) {
+        (red:, green:, blue:) = (this*.to[0], this*.to[1], this*.to[2]);
+        for p: in from, o: in out {
+            light: V = undefined;
+            if S == Rgba {
+                light = this*.bytes[0][usize.from(p*.r)] + this*.bytes[1][usize.from(p*.g)] + this*.bytes[2][usize.from(p*.b)];
+            } else {
+                light = red * between(this*.curves[0]&, p*.r) + green * between(this*.curves[1]&, p*.g) + blue * between(this*.curves[2]&, p*.b);
+            }
+            if T == Rgba {
+                // (a table: three times as fast as the curve)
+                most := f32.from(LIGHTS);
+                at := light * most + 0.5;
+                at = (at > 0.0).select(at, 0.0);
+                at = (at < most).select(at, most);
+                o* = .{ .r = this*.shown[usize.from(at[0])], .g = this*.shown[usize.from(at[1])], .b = this*.shown[usize.from(at[2])], .a = kinds.resized(u8, p*.a) };
+                continue;
+            }
+            o* = kinds.to(T, RgbaFloat{ .r = light[0], .g = light[1], .b = light[2], .a = kinds.part(p*.a) });
+        }
+    };
+}
+
+// A picture made sRGB where it is.
+Colours.apply := proc(this: *Self, pixels: *mut []Rgba) {
+    some: [128]Rgba = undefined;
+    at: usize = 0;
+    while at < pixels.len {
+        n := math.min(pixels.len - at, some.len);
+        std.mem.copy(some mut&[..n], pixels[at..at + n]);
+        this.turn(Rgba, some&[..n], pixels[at..at + n]);
+        at += n;
+    }
+};
+
+// What the curve says between its points.
+between := proc.inline(c: *[STEPS + 1]f32, v: u16) -> f32 {
+    // (65535 is just before the last point's place, 64 * 1024: brought there)
+    at := u32.from(v) + (u32.from(v) >> 15);
+    k := usize.from(at >> 6);
+    part := f32.from(at & 63) * (1.0 / 64.0);
+    here := c*[k];
+    if k == STEPS { return here }
+    return here + (c*[k + 1] - here) * part;
+};
+
+// ---- a profile's bytes
+
+big16 := proc(b: *[]u8, at: usize) -> ?u32 {
+    if at + 2 > b.len { return null }
+    return u32.from(u16.read(b[at..at + 2], .big));
+};
+
+big32 := proc(b: *[]u8, at: usize) -> ?u32 {
+    if at + 4 > b.len { return null }
+    return u32.read(b[at..at + 4], .big);
+};
+
+// A number of 16 bits before the point and 16 after it.
+fixed := proc(b: *[]u8, at: usize) -> ?f64 {
+    return f64.from(i32.bitcast(big32(b, at)? orelse return null)) / 65536.0;
+};
+
+// The element of that name, its type first.
+element := proc(b: *[]u8, name: *[]u8) -> ?*[]u8 {
+    count := math.min(big32(b, 128)? orelse return null, 1000);
+    for k: usize in 0..usize.from(count) {
+        entry := 132 + 12 * k;
+        if entry + 12 > b.len { return null }
+        if !b[entry..entry + 4].eq(name) { continue }
+        from := usize.from(big32(b, entry + 4)? orelse return null);
+        long := usize.from(big32(b, entry + 8)? orelse return null);
+        if from > b.len or long < 8 or long > b.len - from { return null }
+        return b[from..from + long];
+    }
+    return null;
+};
