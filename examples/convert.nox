@@ -2,6 +2,7 @@
 //
 //     nox run examples/convert.nox -- photo.webp photo.png
 //     nox run examples/convert.nox -- photo.png small.jpg 640      (at most 640 pixels wide and high)
+//     nox run examples/convert.nox -- sky.hdr sky.png                (keeps 16 bits)
 //     nox run examples/convert.nox -- song.mp3 song.wav
 std := import("std.nox");
 using std.prelude;
@@ -33,6 +34,11 @@ main := proc() -> i32 {
             .ok => file: do { out = file }
             .err => e: do { return problem(to, e.describe()) }
         }
+    } else if args.len == 3 and image.info(bytes) == .ok and image.info(bytes).ok.bits > 8 and to.ends_with(".png"&) {
+        switch deep(a, bytes) {
+            .ok => file: do { out = file }
+            .err => e: do { return problem(from, e.describe()) }
+        }
     } else {
         side: u32 = u32.max;
         if args.len > 3 { side = u32.parse(args[3]*).ok orelse return problem(args[3]*, "it isn't a number of pixels"&) }
@@ -51,6 +57,13 @@ main := proc() -> i32 {
     if std.fs.write_file(s, to, out) == .err { return problem(to, "it can't be written"&) }
     println(f"{to#s}: {out.len} bytes");
     return 0;
+};
+
+// A PNG of all the bits that the file has.
+deep := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(image.ImageError, *mut []u8) {
+    pic := try image.decode_as(image.Rgba16, a, bytes);
+    defer pic mut&.drop(a);
+    return image.png.encode(a, pic&);
 };
 
 // The picture in the format that the file's name asks for.

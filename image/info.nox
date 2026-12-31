@@ -19,6 +19,7 @@ Info := struct {
     format: Format,
     width: u32,             // as `decode` gives the picture: upright
     height: u32,
+    bits: u8 = 8,           // of each colour in the file: 16 in some PNGs, 32 in HDR pictures (floats), else 8 (or fewer)
     orientation: u8 = 1,    // the EXIF orientation, 1 to 8, that `decode` turns it by (5 to 8: its sides change places)
 };
 
@@ -64,25 +65,25 @@ read := proc(format: Format, bytes: *[]u8) -> Result(ImageError, Info) {
         }
         .hdr do {
             h := try hdr.header(bytes);
-            return sized(format, h.width, h.height);
+            return sized(format, h.width, h.height, 32);
         }
     }
 };
 
-sized := proc(format: Format, width: u32, height: u32) -> Result(ImageError, Info) {
+sized := proc(format: Format, width: u32, height: u32, bits: u8 = 8) -> Result(ImageError, Info) {
     if width == 0 or height == 0 {
         return .{ .corrupt = "a picture with no pixels"& };
     }
-    return Info{ .format = format, .width = width, .height = height };
+    return Info{ .format = format, .width = width, .height = height, .bits = bits };
 };
 
 // IHDR is always the first chunk.
 png := proc(format: Format, bytes: *[]u8) -> Result(ImageError, Info) {
-    if bytes.len < 24 { return .truncated }
+    if bytes.len < 25 { return .truncated }
     if !bytes[12..16].eq("IHDR"&) {
         return .{ .corrupt = "a PNG file that starts with something else"& };
     }
-    return sized(format, be32(bytes, 16), be32(bytes, 20));
+    return sized(format, be32(bytes, 16), be32(bytes, 20), 16 if bytes[24]* == 16 else 8);
 };
 
 // A BITMAPINFOHEADER at `h` (in an icon it gives twice the height).

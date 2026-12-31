@@ -1,0 +1,167 @@
+// The kinds of pixels a picture can have, and how one becomes another.
+//
+//   u8, u16      grey, of 8 or 16 bits
+//   Rgba         red, green, blue and opacity, 8 bits each: what `decode` gives
+//   Rgba16       the same, 16 bits each
+//   RgbaFloat    linear light as f32
+//
+// The ones of whole numbers are sRGB, as nearly every file is; floats are the
+// light itself, which is what adding and averaging want, and what a GPU
+// works with. Changing the kind undoes the curve or does it again.
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Rgba,
+    Rgba16,
+    RgbaFloat,
+    is_pixel,
+    is_grey,
+    colour_of,
+    opaque,
+    to,
+}
+
+// A pixel: red, green, blue and opacity, 0 to 255, in that order in
+// memory (what GPUs call RGBA8; colours are sRGB, opacity not
+// premultiplied).
+Rgba := struct.ordered { r: u8, g: u8, b: u8, a: u8 };
+
+// The same with 0 to 65535 of each (RGBA16).
+Rgba16 := struct.ordered { r: u16, g: u16, b: u16, a: u16 };
+
+// Linear light (RGBA32F): 0 is black, 1 the white of the other kinds, and a
+// picture made of light (HDR) goes beyond. Opacity from 0 to 1.
+RgbaFloat := struct.ordered { r: f32, g: f32, b: f32, a: f32 };
+
+V := Vec(4, f32);
+
+is_grey := proc(T: type) -> compl bool { return T == u8 or T == u16 };
+
+is_pixel := proc(T: type) -> compl bool {
+    return is_grey(T) or T == Rgba or T == Rgba16 or T == RgbaFloat;
+};
+
+// The colour kind whose samples are `S`s.
+colour_of := proc(S: type) -> type { return Rgba if S == u8 else Rgba16 };
+
+with T: type {
+    // `p` as another kind of pixel. Fewer bits are rounded to, more bits
+    // hold the same value (white stays white), and light beyond white is cut
+    // off by the kinds that have no room for it.
+    //
+    // Grey is a colour's brightness as JPEG has it (0.299 red, 0.587 green,
+    // 0.114 blue), and forgets the opacity.
+    to := proc.inline(U: type, p: T) -> U {
+        if T == U {
+            return p;
+        } else if U == RgbaFloat {
+            if is_grey(T) {
+                g := lit(p);
+                return .{ .r = g, .g = g, .b = g, .a = 1 };
+            } else if T == Rgba {
+                return .{ .r = lit(p.r), .g = lit(p.g), .b = lit(p.b), .a = part(p.a) };
+            } else {
+                l := light(V.from([part(p.r), part(p.g), part(p.b), 0]));
+                return .{ .r = l[0], .g = l[1], .b = l[2], .a = part(p.a) };
+            }
+        } else if T == RgbaFloat {
+            if is_grey(U) {
+                return to(U, to(Rgba16, p));
+            } else {
+                S := u8 if U == Rgba else u16;
+                c := curved(V.from([p.r, p.g, p.b, 0]));
+                return .{ .r = level(S, c[0]), .g = level(S, c[1]), .b = level(S, c[2]), .a = level(S, p.a) };
+            }
+        } else if is_grey(U) {
+            if is_grey(T) {
+                return resized(U, p);
+            } else if U == u16 {
+                return brightness(resized(u16, p.r), resized(u16, p.g), resized(u16, p.b));
+            } else {
+                return resized(u8, brightness(p.r, p.g, p.b));
+            }
+        } else {
+            S := u8 if U == Rgba else u16;
+            if is_grey(T) {
+                g := resized(S, p);
+                return .{ .r = g, .g = g, .b = g, .a = S.max };
+            } else {
+                return .{ .r = resized(S, p.r), .g = resized(S, p.g), .b = resized(S, p.b), .a = resized(S, p.a) };
+            }
+        }
+    };
+
+    // Whether nothing shows through it.
+    opaque := proc.inline(p: T) -> bool {
+        if is_grey(T) { return true } else if T == RgbaFloat { return p.a >= 1 } else { return p.a == p.a.type.max }
+    };
+
+    // 8 bits as 16 or 16 as 8, to the nearest.
+    resized := proc.inline(S: type, v: T) -> S {
+        if T == S {
+            return v;
+        } else if S == u16 {
+            return u16.from(v) * 257;
+        } else {
+            // (v / 257 rounded, without dividing)
+            return u8.truncate((u32.from(v) * 255 + 32895) >> 16);
+        }
+    };
+
+    // (65536 of 65536 together, so grey stays the grey it was)
+    brightness := proc.inline(r: T, g: T, b: T) -> T {
+        return T.truncate((u32.from(r) * 19595 + u32.from(g) * 38470 + u32.from(b) * 7471 + 32768) >> 16);
+    };
+
+    // How much of the most it is, 0 to 1: the same for 8 bits as for the 16
+    // that hold them.
+    part := proc.inline(v: T) -> f32 { return f32.from(resized(u16, v)) * (1.0 / 65535.0) };
+
+    // The light of one sample.
+    lit := proc.inline(v: T) -> f32 {
+        if T == u8 { return LIGHT[usize.from(v)] } else { return light(V.splat(part(v)))[0] }
+    };
+}
+
+// 0 to 1 as a whole number; what lies outside goes to the nearest end.
+level := proc.inline(S: type, x: f32) -> S {
+    inside := std.math.min(x, 1.0) if x > 0 else 0.0;       // (nor is a NaN above 0)
+    return S.truncate(u32.from(inside * f32.from(S.max) + 0.5));
+};
+
+// The light of every sample of 8 bits: what `light` gives for the 16 that
+// hold it.
+LIGHT: [256]f32 = proc() -> [256]f32 {
+    all: [256]f32 = undefined;
+    for l: in all mut&, v: u32 in 0.. {
+        s := part(u8.truncate(v));
+        l* = s * (1.0 / 12.92) if s <= 0.04045 else unbent(s);
+    }
+    return all;
+}();
+
+// sRGB's curve undone: ((s + 0.055) / 1.055)^2.4, or s / 12.92 near black.
+light := proc.inline(s: V) -> V {
+    return (s <= 0.04045).select(s * (1.0 / 12.92), unbent(s));
+};
+
+with F: type {
+    // The curve but for the part near black: a quotient of polynomials instead
+    // of a power, within 3 millionths of it, and 16 bits come back as they were.
+    unbent := proc.inline(s: F) -> F {
+        above := (((s * 2.5816032886505127 + 2.8526010513305664) * s + 0.6049082279205322) * s + 0.03939707577228546) * s + 0.0008355464669875801;
+        below := ((s * -0.09211526066064835 + 1.407967209815979) * s + 3.763481378555298) * s + 1.0;
+        return above / below;
+    };
+}
+
+// sRGB's curve: 1.055 * x^(1 / 2.4) - 0.055, in the root of x. For 0 to 1
+// (what is above gives something above 1).
+curved := proc.inline(x: V) -> V {
+    inside := (x > 0.0031308).select(x, 0.0031308);         // (a NaN too)
+    r := std.math.vec.sqrt((inside < 1.0).select(inside, 1.0));
+    above := (((r * 21.178064346313477 + 87.41423797607422) * r + 33.18614196777344) * r + 0.7306666970252991) * r - 0.05080912262201309;
+    below := ((r * 31.581039428710938 + 84.1802978515625) * r + 25.696643829345703) * r + 1.0;
+    return (x > 0.0031308).select(above / below, x * 12.92);
+};

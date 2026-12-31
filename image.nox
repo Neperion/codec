@@ -7,6 +7,7 @@
 //     pic := try image.decode(a, bytes);        // the format from its first bytes
 //     defer pic mut&.drop(a);
 //     pic.pixels[y * pic.width + x]*            // an image.Rgba
+//     map := try image.decode_as(u16, a, bytes);    // or other pixels: here grey, 16 bits
 //     anim := try image.frames(a, bytes);       // or each frame in turn, for an animation
 std := import("std.nox");
 using std.prelude;
@@ -26,11 +27,16 @@ framing := import("image/frames.nox");
 
 export {
     Image,
+    ImageOf,
     Rgba,
+    Rgba16,
+    RgbaFloat,
     ImageError,
     Format,
     Limits,
     decode,
+    decode_as,
+    convert,
     format_of,
     info,
     Info,
@@ -49,11 +55,14 @@ export {
     ico,
     hdr,
     webp,
-    FloatImage,
 }
 
 Image := types.Image;
+ImageOf := types.ImageOf;
 Rgba := types.Rgba;
+Rgba16 := types.Rgba16;
+RgbaFloat := types.RgbaFloat;
+convert := types.convert;
 ImageError := types.ImageError;
 Format := types.Format;
 Limits := types.Limits;
@@ -66,7 +75,6 @@ tga := tga_codec;
 ico := ico_codec;
 hdr := hdr_codec;
 webp := webp_codec;
-FloatImage := hdr_codec.FloatImage;
 Info := headers.Info;
 resize := resizing.resize;
 Frame := framing.Frame;
@@ -119,6 +127,37 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Res
         .ico do { return ico.decode(a, bytes, limits) }
         .hdr do { return hdr.decode(a, bytes, limits) }
         .webp do { return webp.decode(a, bytes, limits) }
+    }
+};
+
+// `decode` into another kind of pixels, which says how the picture is kept:
+//
+//     Rgba         8 bits of red, green, blue and opacity (`decode`)
+//     Rgba16       16 bits of each
+//     RgbaFloat    linear light, with what is brighter than white
+//     u8, u16      grey, of 8 or 16 bits
+//
+// What the file has more of is kept: all bits of a 16-bit PNG, all light of
+// an HDR picture. `info` says how many bits those are.
+//
+//     heights := try image.decode_as(u16, a, bytes);
+//     defer heights mut&.drop(a);
+//     heights&.at(x, y)                       // a u16
+decode_as := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
+    if T == Rgba {
+        return decode(a, bytes, limits);
+    } else {
+        format := format_of(bytes)? orelse return .unknown_format;
+        switch format {
+            .png do { return png.decode_as(T, a, bytes, limits) }
+            .jpeg do { return jpeg.decode_as(T, a, bytes, limits) }
+            .hdr do { return hdr.decode_as(T, a, bytes, limits) }
+            else { }
+        }
+        // (all the others have 8 bits)
+        pic := try decode(a, bytes, limits);
+        defer pic mut&.drop(a);
+        return convert(T, a, pic&, limits);
     }
 };
 

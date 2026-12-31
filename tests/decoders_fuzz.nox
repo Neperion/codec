@@ -118,6 +118,39 @@ test_jpeg_whole := proc() -> Result(Error) {
     ]&);
 };
 
+// What can be read in one kind of pixels can be in all.
+test_kinds := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        bytes := try right_png(a, input) if image.format_of(input) == .png else try a.dupe(input);
+        defer a.free(bytes);
+        about := image.info(bytes).ok orelse return .ok;
+        if u64.from(about.width) * u64.from(about.height) > 1 << 20 { return .ok }
+        pic := image.decode(a, bytes);
+        reads := pic == .ok;
+        if reads { pic.ok mut&.drop(a) }
+        try in_kind(u8, a, bytes, reads);
+        try in_kind(u16, a, bytes, reads);
+        try in_kind(image.Rgba16, a, bytes, reads);
+        return in_kind(image.RgbaFloat, a, bytes, reads);
+    }, .{ .name = "kinds"&, .max_len = 16384, .seeds = [
+        file("images/deep_rgb_key.png"),
+        file("images/deep_interlaced.png"),
+        file("images/two_bits_key.png"),
+        file("images/pal.png"),
+        file("images/photo_420.jpg"),
+        file("images/photo_420_progressive.jpg"),
+        file("images/flat.hdr"),
+    ]& });
+};
+
+in_kind := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, reads: bool) -> Result(Error) {
+    pic := image.decode_as(T, a, bytes);
+    if pic == .err { return std.testing.expect(!reads) }
+    pic.ok mut&.drop(a);
+    return std.testing.expect(reads);
+};
+
 // A file's frames one at a time, twice: as many again, and the same end.
 test_frames := proc() -> Result(Error) {
     return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {

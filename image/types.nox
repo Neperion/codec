@@ -1,19 +1,24 @@
 // The picture every codec reads into and writes from.
 std := import("std.nox");
 using std.prelude;
+builtin := import("builtin");
+kinds := import("pixels.nox");
 
 export {
     Image,
+    ImageOf,
     Rgba,
+    Rgba16,
+    RgbaFloat,
+    convert,
     ImageError,
     Format,
     Limits,
 }
 
-// A pixel: red, green, blue and opacity, 0 to 255, in that order in
-// memory (what GPUs call RGBA8; colours are sRGB, opacity not
-// premultiplied).
-Rgba := struct.ordered { r: u8, g: u8, b: u8, a: u8 };
+Rgba := kinds.Rgba;
+Rgba16 := kinds.Rgba16;
+RgbaFloat := kinds.RgbaFloat;
 
 // The formats of `image.decode`.
 Format := union { qoi:, bmp:, png:, jpeg:, gif:, tga:, ico:, hdr:, webp: };
@@ -45,42 +50,63 @@ ImageError.describe := proc(self: Self) -> *str {
 //
 //     pic := try image.decode(a, upload, .{ .max_pixels = 4_000_000 });
 Limits := struct {
-    max_pixels: u64 = 1 << 28,          // of 4 bytes each; an animation's frames count together
+    max_pixels: u64 = 1 << 28,          // of 4 bytes each (one of 16 counts as four); an animation's frames count together
 };
 
-// Whether a picture may have that many pixels. (Where a usize has 32 bits
-// never more than 2^28, so that no sum of their bytes is too large for one.)
-Limits.allow := proc(self: Self, pixels: u64) -> bool {
-    return pixels <= self.max_pixels and pixels <= u64.from(usize.max / 16) + 1;
+// Whether a picture may have that many pixels, of `size` bytes each. (Where
+// a usize has 32 bits never more than 2^28 of 4, so that no sum of their
+// bytes is too large for one.)
+Limits.allow := proc(self: Self, pixels: u64, size: usize = 4) -> bool {
+    each := u64.from(std.math.max(size, 4)) / 4;
+    return pixels <= self.max_pixels / each and pixels <= (u64.from(usize.max / 16) + 1) / each;
 };
 
-// `width` x `height` pixels, rows from the top.
-Image := struct {
-    width: u32,
-    height: u32,
-    pixels: *mut []Rgba,
+// A picture whose pixels are `T`s: `width` x `height` of them, rows from the
+// top. `T` is Rgba, Rgba16 or RgbaFloat, or for grey ones u8 or u16.
+ImageOf := proc(T: type) -> type {
+    builtin.require(kinds.is_pixel(T), "a picture's pixels are Rgba, Rgba16 or RgbaFloat, or u8 or u16 for grey");
+    return struct {
+        width: u32,
+        height: u32,
+        pixels: *mut []T,
+    };
 };
 
-// A picture of that size, its pixels undefined.
-Image.new := proc(a: std.mem.Allocator, width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, Self) {
-    n := u64.from(width) * u64.from(height);
-    if !limits.allow(n) {
-        return .too_large;
-    }
-    pixels := a.alloc(Rgba, usize.from(n)).ok orelse return .out_of_memory;
-    return Self{ .width = width, .height = height, .pixels = pixels };
-};
+// The usual picture: 8 bits of red, green, blue and opacity.
+Image := ImageOf(Rgba);
 
-// Frees the pixels, with the allocator they came from.
-Image.drop := proc(this: *mut Self, a: std.mem.Allocator) {
-    a.free(this*.pixels);
-    this* = undefined;
-};
+with T: type {
+    // A picture of that size, its pixels undefined.
+    ImageOf(T).new := proc(a: std.mem.Allocator, width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, Self) {
+        n := u64.from(width) * u64.from(height);
+        if !limits.allow(n, T.size) {
+            return .too_large;
+        }
+        pixels := a.alloc(T, usize.from(n)).ok orelse return .out_of_memory;
+        return Self{ .width = width, .height = height, .pixels = pixels };
+    };
 
-// The pixel at column `x` and row `y`, both from 0.
-Image.at := proc(this: *Self, x: u32, y: u32) -> Rgba {
-    return this*.pixels[usize.from(y) * usize.from(this*.width) + usize.from(x)]*;
-};
+    // Frees the pixels, with the allocator they came from.
+    ImageOf(T).drop := proc(this: *mut Self, a: std.mem.Allocator) {
+        a.free(this*.pixels);
+        this* = undefined;
+    };
+
+    // The pixel at column `x` and row `y`, both from 0.
+    ImageOf(T).at := proc(this: *Self, x: u32, y: u32) -> T {
+        return this*.pixels[usize.from(y) * usize.from(this*.width) + usize.from(x)]*;
+    };
+
+    // The picture in another kind of pixels, allocated with `a`; the one given
+    // is left as it is.
+    //
+    //     shown := try image.convert(image.Rgba, a, heights&);
+    convert := proc(U: type, a: std.mem.Allocator, from: *ImageOf(T), limits: Limits = .{ }) -> Result(ImageError, ImageOf(U)) {
+        out := try ImageOf(U).new(a, from*.width, from*.height, limits);
+        for p: in from*.pixels, o: in out.pixels { o* = kinds.to(U, p*) }
+        return out;
+    };
+}
 
 // The pixels as 0xRRGGBB, over `background` where they are see-through
 // (what a window of the media library shows).

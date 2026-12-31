@@ -2,101 +2,122 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
+kinds := import("pixels.nox");
 
 export {
     resize,
 }
 
-Image := types.Image;
-Rgba := types.Rgba;
+ImageOf := types.ImageOf;
+RgbaFloat := types.RgbaFloat;
 ImageError := types.ImageError;
 Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
-// The picture at `width` x `height` pixels, allocated with `a`; the one
-// given is left as it is. Both must be at least 1. The picture is stretched
-// where the two sizes have different shapes.
-//
-// A pixel is a square, and both sizes cover the same area: column x of the
-// result covers columns x * W / width to (x + 1) * W / width of the
-// original's W, rows alike. The two directions are done each by its own rule:
-//
-// - made smaller, a pixel is the average of the area it covers, those at
-//   its edges counting by the part of them that is inside;
-// - made larger, it is between the two pixels whose middles are nearest to
-//   its own, by how near each is (past the outermost middles: the edge's);
-// - left as it was, it stays exactly as it was.
-//
-// The averages are of the sRGB values as stored, as browsers and most
-// programs do it, and exact: rounded once, at the end, so one colour stays
-// that colour. A pixel counts by its opacity, so the colour under
-// see-through ones doesn't show at edges.
-resize := proc(a: Allocator, from: *Image, width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, Image) {
-    if width == 0 or height == 0 or from*.width == 0 or from*.height == 0 {
-        return .{ .unsupported = "a picture of no pixels"& };
-    }
-    if !limits.allow(u64.from(width) * u64.from(height)) {
-        return .too_large;
-    }
-    across := try Axis.new(a, from*.width, width);
-    defer across mut&.drop(a);
-    down := try Axis.new(a, from*.height, height);
-    defer down mut&.drop(a);
-    // (a sum of 255 * 255 for each part of the whole must fit in 64 bits;
-    // only a line made into a line the other way comes near)
-    if across.total > (1 << 47) / down.total {
-        return .too_large;
-    }
-    opaque := true;
-    for p: in from*.pixels {
-        if p*.a != 255 {
-            opaque = false;
-            break;
+// What the pixels are added up in: whole numbers stay exact, light is of
+// any size. Of red, green, blue and opacity, or of grey alone.
+Sum := proc(T: type) -> type {
+    return [4]f64 if T == RgbaFloat else [1]u64 if kinds.is_grey(T) else [4]u64;
+};
+
+with T: type {
+    // The picture at `width` x `height` pixels, allocated with `a`; the one
+    // given is left as it is. Both must be at least 1. The picture is stretched
+    // where the two sizes have different shapes.
+    //
+    // A pixel is a square, and both sizes cover the same area: column x of the
+    // result covers columns x * W / width to (x + 1) * W / width of the
+    // original's W, rows alike. The two directions are done each by its own rule:
+    //
+    // - made smaller, a pixel is the average of the area it covers, those at
+    //   its edges counting by the part of them that is inside;
+    // - made larger, it is between the two pixels whose middles are nearest to
+    //   its own, by how near each is (past the outermost middles: the edge's);
+    // - left as it was, it stays exactly as it was.
+    //
+    // The averages are of the values as stored: sRGB, as browsers and most
+    // programs do it, or light, for a picture of `RgbaFloat`s. The ones of whole
+    // numbers are exact, rounded once, at the end, so one colour stays that
+    // colour. A pixel counts by its opacity, so the colour under see-through
+    // ones doesn't show at edges.
+    resize := proc(a: Allocator, from: *ImageOf(T), width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
+        if width == 0 or height == 0 or from*.width == 0 or from*.height == 0 {
+            return .{ .unsupported = "a picture of no pixels"& };
         }
-    }
-    w := usize.from(width);
-    // the sums of two rows of the original, across, and of the row being made
-    sums := a.alloc([4]u64, w * 3).ok orelse return .out_of_memory;
-    defer a.free(sums);
-    row := sums[w * 2..];
-    held: [2]?usize = [null, null];         // which row each of the two is
-    out := try Image.new(a, width, height, limits);
-    for y: in 0..usize.from(height) {
-        for s: in row { s* = [0, 0, 0, 0] }
-        weights := down.weights[down.starts[y]*..down.starts[y + 1]*];
-        for weight: in weights, k: in 0.. {
-            source := down.first[y]* + k;
-            slot := source & 1;
-            line := sums[slot * w..(slot + 1) * w];
-            if held[slot] != source {
-                held[slot] = source;
-                pixels := from*.pixels[source * usize.from(from*.width)..(source + 1) * usize.from(from*.width)];
-                if opaque { sum_opaque(across&, pixels, line) } else { sum(across&, pixels, line) }
-            }
-            n := u64.from(weight*);
-            for s: in row, l: in line {
-                for c: in 0..4 { s*[c] += l*[c] * n }
+        if !limits.allow(u64.from(width) * u64.from(height), T.size) {
+            return .too_large;
+        }
+        across := try Axis.new(a, from*.width, width);
+        defer across mut&.drop(a);
+        down := try Axis.new(a, from*.height, height);
+        defer down mut&.drop(a);
+        // (a sum of 255 * 255 for each part of the whole must fit in 64 bits,
+        // or of 65535 * 65535; only a line made into a line the other way comes
+        // near)
+        room: u64 = 1 << 32 if T == u16 or T == types.Rgba16 else 1 << 47;
+        if across.total > room / down.total {
+            return .too_large;
+        }
+        opaque := true;
+        for p: in from*.pixels {
+            if !kinds.opaque(p*) {
+                opaque = false;
+                break;
             }
         }
-        made := out.pixels[y * w..(y + 1) * w];
-        total := across.total * down.total;
-        for s: in row, p: in made {
-            // (s[3]: the opacity's sum, what the colours were counted by)
-            whole := total if opaque else s*[3];
-            if whole == 0 {
-                p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-                continue;
+        w := usize.from(width);
+        // the sums of two rows of the original, across, and of the row being made
+        sums := a.alloc(Sum(T), w * 3).ok orelse return .out_of_memory;
+        defer a.free(sums);
+        row := sums[w * 2..];
+        held: [2]?usize = [null, null];         // which row each of the two is
+        out := try ImageOf(T).new(a, width, height, limits);
+        for y: in 0..usize.from(height) {
+            for s: in row { s* = [0].repeat(Sum(T).len) }
+            weights := down.weights[down.starts[y]*..down.starts[y + 1]*];
+            for weight: in weights, k: in 0.. {
+                source := down.first[y]* + k;
+                slot := source & 1;
+                line := sums[slot * w..(slot + 1) * w];
+                if held[slot] != source {
+                    held[slot] = source;
+                    pixels := from*.pixels[source * usize.from(from*.width)..(source + 1) * usize.from(from*.width)];
+                    if opaque { sum_opaque(T, across&, pixels, line) } else { sum(T, across&, pixels, line) }
+                }
+                n := Sum(T).child.from(weight*);
+                for s: in row, l: in line {
+                    for c: in 0..Sum(T).len { s*[c] += l*[c] * n }
+                }
             }
+            made := out.pixels[y * w..(y + 1) * w];
+            total := Sum(T).child.from(across.total * down.total);
+            for s: in row, p: in made { p* = average(T, s*, total, opaque) }
+        }
+        return out;
+    };
+}
+
+// The pixel of a sum: `total` parts together, the colours counted by their
+// opacity unless all are opaque.
+average := proc.inline(T: type, s: Sum(T), total: Sum(T).child, opaque: bool) -> T {
+    if kinds.is_grey(T) {
+        return T.truncate((s[0] + total / 2) / total);
+    } else {
+        whole := total if opaque else s[3];
+        if whole == 0 { return .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
+        if T == RgbaFloat {
+            return .{ .r = f32.from(s[0] / whole), .g = f32.from(s[1] / whole), .b = f32.from(s[2] / whole), .a = 1 if opaque else f32.from(s[3] / total) };
+        } else {
+            S := T.fields[0].value_type;
             half := whole / 2;
-            p* = .{
-                .r = u8.truncate((s*[0] + half) / whole),
-                .g = u8.truncate((s*[1] + half) / whole),
-                .b = u8.truncate((s*[2] + half) / whole),
-                .a = 255 if opaque else u8.truncate((s*[3] + total / 2) / total),
+            return .{
+                .r = S.truncate((s[0] + half) / whole),
+                .g = S.truncate((s[1] + half) / whole),
+                .b = S.truncate((s[2] + half) / whole),
+                .a = S.max if opaque else S.truncate((s[3] + total / 2) / total),
             };
         }
     }
-    return out;
 };
 
 // One direction: which of the `from` pixels in a line make each of the
@@ -168,39 +189,44 @@ Axis.drop := proc(this: *mut Self, a: Allocator) {
 };
 
 // The sums across one row, each colour by its opacity.
-sum := proc(across: *Axis, pixels: *[]Rgba, out: *mut []([4]u64)) {
-    for o: in out, x: in 0.. {
-        r: u64 = 0;
-        g: u64 = 0;
-        b: u64 = 0;
-        alpha: u64 = 0;
-        first := across*.first[x]*;
-        for weight: in across*.weights[across*.starts[x]*..across*.starts[x + 1]*], k: in 0.. {
-            p := pixels[first + k]*;
-            n := u64.from(weight*) * u64.from(p.a);
-            r += u64.from(p.r) * n;
-            g += u64.from(p.g) * n;
-            b += u64.from(p.b) * n;
-            alpha += n;
+sum := proc(T: type, across: *Axis, pixels: *[]T, out: *mut []Sum(T)) {
+    Whole := Sum(T).child;
+    if kinds.is_grey(T) {
+        sum_opaque(T, across, pixels, out);
+    } else {
+        for o: in out, x: in 0.. {
+            made: Sum(T) = [0].repeat(Sum(T).len);
+            first := across*.first[x]*;
+            for weight: in across*.weights[across*.starts[x]*..across*.starts[x + 1]*], k: in 0.. {
+                p := pixels[first + k]*;
+                n := Whole.from(weight*) * Whole.from(p.a);
+                made[0] += Whole.from(p.r) * n;
+                made[1] += Whole.from(p.g) * n;
+                made[2] += Whole.from(p.b) * n;
+                made[3] += n;
+            }
+            o* = made;
         }
-        o* = [r, g, b, alpha];
     }
 };
 
 // The same where every pixel is opaque: nothing to count by.
-sum_opaque := proc(across: *Axis, pixels: *[]Rgba, out: *mut []([4]u64)) {
+sum_opaque := proc(T: type, across: *Axis, pixels: *[]T, out: *mut []Sum(T)) {
+    Whole := Sum(T).child;
     for o: in out, x: in 0.. {
-        r: u64 = 0;
-        g: u64 = 0;
-        b: u64 = 0;
+        made: Sum(T) = [0].repeat(Sum(T).len);
         first := across*.first[x]*;
         for weight: in across*.weights[across*.starts[x]*..across*.starts[x + 1]*], k: in 0.. {
             p := pixels[first + k]*;
-            n := u64.from(weight*);
-            r += u64.from(p.r) * n;
-            g += u64.from(p.g) * n;
-            b += u64.from(p.b) * n;
+            n := Whole.from(weight*);
+            if kinds.is_grey(T) {
+                made[0] += Whole.from(p) * n;
+            } else {
+                made[0] += Whole.from(p.r) * n;
+                made[1] += Whole.from(p.g) * n;
+                made[2] += Whole.from(p.b) * n;
+            }
         }
-        o* = [r, g, b, 0];
+        o* = made;
     }
 };

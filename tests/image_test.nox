@@ -195,26 +195,22 @@ icon_checks := proc(a: std.mem.Allocator) -> bool {
 hdr_round := proc(a: std.mem.Allocator) -> bool {
     w: u32 = 40;
     h: u32 = 9;
-    pixels := a.alloc(f32, usize.from(w * h) * 3).ok orelse return false;
-    for v: in pixels, i: in 0.. {
-        v* = f32.from(i % 17) * 0.37 + f32.from(i / 120) * 5.0 if i % 7 != 0 else 0.002;
-        if i / 3 % 9 == 0 { v* = 3.0 }        // runs
-    }
-    pic := image.FloatImage{ .width = w, .height = h, .pixels = pixels };
+    pic := image.ImageOf(image.RgbaFloat).new(a, w, h).ok orelse return false;
     defer pic mut&.drop(a);
-    file := image.hdr.encode_float(a, pic&).ok orelse return false;
+    value := proc(i: usize) -> f32 {
+        if i / 3 % 9 == 0 { return 3.0 }        // runs
+        return f32.from(i % 17) * 0.37 + f32.from(i / 120) * 5.0 if i % 7 != 0 else 0.002;
+    };
+    for p: in pic.pixels, i: in 0.. { p* = .{ .r = value(i * 3), .g = value(i * 3 + 1), .b = value(i * 3 + 2), .a = 1 } }
+    file := image.hdr.encode(a, pic&).ok orelse return false;
     defer a.free(file);
     _ = std.fs.write_file(std.Stream.blocking(), "tests/images/out.hdr"&, file);
-    back := image.hdr.decode_float(a, file).ok orelse return false;
-    b := back;
+    b := image.decode_as(image.RgbaFloat, a, file).ok orelse return false;
     defer b mut&.drop(a);
     worst: f32 = 0;
-    for i: in 0..usize.from(w * h) {
-        top := std.math.max(pixels[i * 3]*, std.math.max(pixels[i * 3 + 1]*, pixels[i * 3 + 2]*));
-        for c: in 0..3 {
-            d := std.math.abs(b.pixels[i * 3 + c]* - pixels[i * 3 + c]*) / top;
-            worst = std.math.max(worst, d);
-        }
+    for p: in pic.pixels, q: in b.pixels {
+        top := std.math.max(p*.r, std.math.max(p*.g, p*.b));
+        for d: in [q*.r - p*.r, q*.g - p*.g, q*.b - p*.b] { worst = std.math.max(worst, std.math.abs(d) / top) }
     }
     ok := b.width == w and b.height == h and worst < 1.0 / 128.0;
     println(f"hdr round trip: {file.len} bytes, worst {worst} of the brightest channel, {"ok"& if ok else "DIFFERS"&}");

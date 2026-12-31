@@ -1,0 +1,389 @@
+// Pictures in every kind of pixels: 16-bit PNGs against what ImageMagick
+// reads (tests/make_images.py), each kind changed into each other by the
+// definition, written and read back, by rows, resized, and running out of
+// memory.
+//
+//     nox test tests/pixels_test.nox           (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+Rgba := image.Rgba;
+Rgba16 := image.Rgba16;
+RgbaFloat := image.RgbaFloat;
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+DEEP := [
+    (file("images/deep_grey.png"), file("images/deep_grey.png.rgba16")),
+    (file("images/deep_grey_key.png"), file("images/deep_grey_key.png.rgba16")),
+    (file("images/deep_grey_alpha.png"), file("images/deep_grey_alpha.png.rgba16")),
+    (file("images/deep_rgb.png"), file("images/deep_rgb.png.rgba16")),
+    (file("images/deep_rgb_key.png"), file("images/deep_rgb_key.png.rgba16")),
+    (file("images/deep_rgba.png"), file("images/deep_rgba.png.rgba16")),
+    (file("images/deep_interlaced.png"), file("images/deep_interlaced.png.rgba16")),
+    (file("images/two_bits_key.png"), file("images/two_bits_key.png.rgba16")),
+    (file("images/two_bits_interlaced.png"), file("images/two_bits_interlaced.png.rgba16")),
+    (file("images/rgb_key.png"), file("images/rgb_key.png.rgba16")),
+];
+
+// ---- the kinds, by their definitions
+
+undone := proc(s: f64) -> f64 {
+    return s / 12.92 if s <= 0.04045 else std.math.pow((s + 0.055) / 1.055, 2.4);
+};
+
+near := proc(a: f64, b: f64, most: f64) -> bool {
+    return std.math.abs(a - b) <= most;
+};
+
+with T: type {
+    // Whether `p` is the 16-bit colour `want` in its own kind.
+    is_that := proc(p: T, want: Rgba16) -> bool {
+        r := f64.from(want.r) / 65535.0;
+        g := f64.from(want.g) / 65535.0;
+        b := f64.from(want.b) / 65535.0;
+        a := f64.from(want.a) / 65535.0;
+        grey := 0.299 * r + 0.587 * g + 0.114 * b;
+        if T == u8 {
+            return near(f64.from(p), grey * 255.0, 0.51);           // (rounded twice)
+        } else if T == u16 {
+            return near(f64.from(p), grey * 65535.0, 1.1);          // (its weights are of 65536)
+        } else if T == RgbaFloat {
+            return near(f64.from(p.r), undone(r), 3e-6) and near(f64.from(p.g), undone(g), 3e-6) and near(f64.from(p.b), undone(b), 3e-6) and near(f64.from(p.a), a, 1e-6);
+        } else {
+            most := f64.from(p.r.type.max);
+            half := 0.5 + 1e-9;
+            return near(f64.from(p.r), r * most, half) and near(f64.from(p.g), g * most, half) and near(f64.from(p.b), b * most, half) and near(f64.from(p.a), a * most, half);
+        }
+    };
+}
+
+// ---- reading
+
+reads := proc(T: type, bytes: *[]u8, raw: *[]u8) -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode_as(T, a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    try expect(pic.pixels.len * 8 == raw.len);
+    for p: in pic.pixels, i: in 0.. {
+        part := proc(raw: *[]u8, at: usize) -> u16 { return u16.from(raw[at]*) | u16.from(raw[at + 1]*) << 8 };
+        want := Rgba16{ .r = part(raw, i * 8), .g = part(raw, i * 8 + 2), .b = part(raw, i * 8 + 4), .a = part(raw, i * 8 + 6) };
+        if !is_that(p*, want) {
+            println(f"{T.name&}, pixel {i}: not {want.r} {want.g} {want.b} {want.a}");
+            return .{ .test = .failed };
+        }
+    }
+    // the same by rows, some at a time
+    d := image.png.open(a, bytes).ok orelse return .{ .test = .failed };
+    defer d mut&.drop();
+    width := usize.from(d.width);
+    some := try a.alloc(T, width * 4);
+    defer a.free(some);
+    y: usize = 0;
+    while true {
+        n := d mut&.rows(some).ok orelse return .{ .test = .failed };
+        if n == 0 { break }
+        try expect(std.mem.bytes_of(some[..n * width]).eq(std.mem.bytes_of(pic.pixels[y * width..(y + n) * width])));
+        y += n;
+    }
+    return expect(y == usize.from(d.height));
+};
+
+test_png_in_every_kind := proc() -> Result(Error) {
+    for (bytes:, raw:) in DEEP {
+        try reads(u8, bytes, raw);
+        try reads(u16, bytes, raw);
+        try reads(Rgba, bytes, raw);
+        try reads(Rgba16, bytes, raw);
+        try reads(RgbaFloat, bytes, raw);
+    }
+    return .ok;
+};
+
+// Every format in every kind: what `convert` makes of `decode`'s picture,
+// but for those that know better (16 bits, an HDR's light, a JPEG's own
+// brightness).
+others := proc(T: type) -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in [file("images/small.qoi"), file("images/alpha.bmp"), file("images/alpha.tga"), file("images/still.gif"), file("images/icon.ico"), file("images/alpha_lossless.webp"), file("images/pal.png"), file("images/bw.png"), file("images/la.png")] {
+        pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        made := image.decode_as(T, a, bytes).ok orelse return .{ .test = .failed };
+        defer made mut&.drop(a);
+        same := image.convert(T, a, pic&).ok orelse return .{ .test = .failed };
+        defer same mut&.drop(a);
+        try expect(made.width == pic.width and made.height == pic.height);
+        try expect(std.mem.bytes_of(made.pixels).eq(std.mem.bytes_of(same.pixels)));
+    }
+    return .ok;
+};
+
+test_every_format := proc() -> Result(Error) {
+    try others(u8);
+    try others(u16);
+    try others(Rgba);
+    try others(Rgba16);
+    return others(RgbaFloat);
+};
+
+test_jpeg_grey := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for (bytes:, want:) in [
+        (file("images/photo_420.jpg"), file("images/photo_420.jpg.grey")),
+        (file("images/photo_444_progressive.jpg"), file("images/photo_444_progressive.jpg.grey")),
+        (file("images/gray.jpg"), file("images/gray.jpg.grey")),
+    ] {
+        pic := image.decode_as(u8, a, bytes).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        try expect(pic.pixels.len == want.len);
+        for p: in pic.pixels, w: in want { try expect(std.math.abs(i32.from(p*) - i32.from(w*)) <= 2) }
+        deep := image.decode_as(u16, a, bytes).ok orelse return .{ .test = .failed };
+        defer deep mut&.drop(a);
+        for p: in pic.pixels, q: in deep.pixels { try expect(u16.from(p*) * 257 == q*) }
+    }
+    return .ok;
+};
+
+test_info_says_the_bits := proc() -> Result(Error) {
+    try expect(image.info(file("images/deep_grey.png")).ok.bits == 16);
+    try expect(image.info(file("images/deep_rgba.png")).ok.bits == 16);
+    try expect(image.info(file("images/two_bits_key.png")).ok.bits == 8);
+    try expect(image.info(file("images/photo_420.jpg")).ok.bits == 8);
+    return expect(image.info(file("images/bright.hdr")).ok.bits == 32);
+};
+
+// ---- changing the kind
+
+test_every_value_there_and_back := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    greys := try a.alloc(u16, 65536);
+    defer a.free(greys);
+    for g: in greys, v: u32 in 0.. { g* = u16.truncate(v) }
+    all := image.ImageOf(u16){ .width = 256, .height = 256, .pixels = greys };
+    float := image.convert(RgbaFloat, a, all&).ok orelse return .{ .test = .failed };
+    defer float mut&.drop(a);
+    back := image.convert(u16, a, float&).ok orelse return .{ .test = .failed };
+    defer back mut&.drop(a);
+    bytes := image.convert(u8, a, all&).ok orelse return .{ .test = .failed };
+    defer bytes mut&.drop(a);
+    for g: in greys, f: in float.pixels, b: in back.pixels, n: in bytes.pixels {
+        want := Rgba16{ .r = g*, .g = g*, .b = g*, .a = 65535 };
+        try expect(b* == g* and is_that(f*, want));
+        try expect(near(f64.from(n*), f64.from(g*) / 257.0, 0.5));
+    }
+    // 8 bits come back from every other kind
+    for v: u32 in 0..256 {
+        n := u8.truncate(v);
+        one := [Rgba{ .r = n, .g = 255 - n, .b = n / 2, .a = n }]mut&;
+        pic := image.Image{ .width = 1, .height = 1, .pixels = one };
+        deep := image.convert(Rgba16, a, pic&).ok orelse return .{ .test = .failed };
+        defer deep mut&.drop(a);
+        light := image.convert(RgbaFloat, a, pic&).ok orelse return .{ .test = .failed };
+        defer light mut&.drop(a);
+        p := image.convert(Rgba, a, deep&).ok orelse return .{ .test = .failed };
+        defer p mut&.drop(a);
+        q := image.convert(Rgba, a, light&).ok orelse return .{ .test = .failed };
+        defer q mut&.drop(a);
+        try expect(p.pixels[0]* == one[0]* and q.pixels[0]* == one[0]*);
+    }
+    return .ok;
+};
+
+test_light_without_room := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    one := [RgbaFloat{ .r = f32.nan, .g = -3, .b = 7, .a = f32.inf }]mut&;
+    pic := image.ImageOf(RgbaFloat){ .width = 1, .height = 1, .pixels = one };
+    seen := image.convert(Rgba16, a, pic&).ok orelse return .{ .test = .failed };
+    defer seen mut&.drop(a);
+    return expect(seen.pixels[0]* == Rgba16{ .r = 0, .g = 0, .b = 65535, .a = 65535 });
+};
+
+// ---- writing
+
+// Written and read back: the same pixels (floats: as 16 bits hold them), in
+// as many bits as the kind has.
+round := proc(T: type, bytes: *[]u8, depth: u8) -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode_as(T, a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    made := image.png.encode(a, pic&).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    try expect(made[24]* == depth);
+    back := image.decode_as(T, a, made).ok orelse return .{ .test = .failed };
+    defer back mut&.drop(a);
+    for p: in pic.pixels, q: in back.pixels, i: in 0.. {
+        if p* != q* {
+            println(f"{T.name&}, pixel {i} changed");
+            return .{ .test = .failed };
+        }
+    }
+    return .ok;
+};
+
+test_png_written := proc() -> Result(Error) {
+    for (bytes:, _) in DEEP {
+        try round(u8, bytes, 8);
+        try round(u16, bytes, 16);
+        try round(Rgba, bytes, 8);
+        try round(Rgba16, bytes, 16);
+        try round(RgbaFloat, bytes, 16);
+    }
+    return .ok;
+};
+
+// The rows of one kind into each of the kinds of file.
+test_png_written_by_rows := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode_as(Rgba16, a, file("images/deep_rgba.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    width := usize.from(pic.width);
+    kinds: [8]image.png.Kind = [.grey, .grey_alpha, .rgb, .rgba, .grey16, .grey_alpha16, .rgb16, .rgba16];
+    for kind: in kinds, k: usize in 0.. {
+        out := std.io.Allocating.new(a);
+        defer out mut&.drop();
+        e := image.png.begin(a, out.writer mut&, pic.width, pic.height, kind).ok orelse return .{ .test = .failed };
+        defer e mut&.drop();
+        for y: in 0..usize.from(pic.height) { try e mut&.rows(pic.pixels[y * width..(y + 1) * width]) }
+        try e mut&.finish();
+        back := image.decode_as(Rgba16, a, out&.written()).ok orelse return .{ .test = .failed };
+        defer back mut&.drop(a);
+        deep := k >= 4;
+        try expect(out&.written()[24]* == (16 if deep else 8));
+        for p: in pic.pixels, q: in back.pixels {
+            want := p*;
+            if k % 4 < 2 {
+                g := (u32.from(p*.r) * 19595 + u32.from(p*.g) * 38470 + u32.from(p*.b) * 7471 + 32768) >> 16;
+                want.r = u16.truncate(g);
+                want.g = want.r;
+                want.b = want.r;
+            }
+            if k % 2 == 0 { want.a = 65535 }
+            off := std.math.max(std.math.max(std.math.abs(i32.from(want.r) - i32.from(q*.r)), std.math.abs(i32.from(want.g) - i32.from(q*.g))), std.math.max(std.math.abs(i32.from(want.b) - i32.from(q*.b)), std.math.abs(i32.from(want.a) - i32.from(q*.a))));
+            // (8 bits: the nearest, or the next to it for a grey rounded twice)
+            try expect(off <= (0 if deep else 130));
+        }
+    }
+    return .ok;
+};
+
+test_hdr_and_jpeg_written := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    // a grey picture as a JPEG has one component, whatever kind it is
+    grey := image.decode_as(u8, a, file("images/photo_420.jpg")).ok orelse return .{ .test = .failed };
+    defer grey mut&.drop(a);
+    deep := image.convert(Rgba16, a, grey&).ok orelse return .{ .test = .failed };
+    defer deep mut&.drop(a);
+    one := image.jpeg.encode(a, grey&).ok orelse return .{ .test = .failed };
+    defer a.free(one);
+    two := image.jpeg.encode(a, deep&).ok orelse return .{ .test = .failed };
+    defer a.free(two);
+    try expect(one.eq(two));
+    // light, within what RGBE holds of it
+    sky := image.decode_as(RgbaFloat, a, file("images/bright.hdr")).ok orelse return .{ .test = .failed };
+    defer sky mut&.drop(a);
+    for p: in sky.pixels, i: in 0.. { p*.r *= f32.from(i % 7) }
+    made := image.hdr.encode(a, sky&).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    back := image.decode_as(RgbaFloat, a, made).ok orelse return .{ .test = .failed };
+    defer back mut&.drop(a);
+    brightest: f32 = 0;
+    for p: in sky.pixels, q: in back.pixels {
+        most := std.math.max(p*.r, std.math.max(p*.g, p*.b));
+        brightest = std.math.max(brightest, most);
+        try expect(std.math.abs(p*.r - q*.r) <= most / 128.0 and std.math.abs(p*.g - q*.g) <= most / 128.0 and std.math.abs(p*.b - q*.b) <= most / 128.0);
+    }
+    return expect(brightest > 4);
+};
+
+// ---- resizing
+
+// Halved, each pixel is the average of four; one colour stays that colour
+// at any size.
+halved := proc(T: type) -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode_as(T, a, file("images/deep_rgb.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    large := image.resize(a, pic&, pic.width * 2, pic.height * 2).ok orelse return .{ .test = .failed };
+    defer large mut&.drop(a);
+    small := image.resize(a, large&, pic.width, pic.height).ok orelse return .{ .test = .failed };
+    defer small mut&.drop(a);
+    for y: in 0..pic.height {
+        for x: in 0..pic.width {
+            got := small&.at(x, y);
+            four := [large&.at(2 * x, 2 * y), large&.at(2 * x + 1, 2 * y), large&.at(2 * x, 2 * y + 1), large&.at(2 * x + 1, 2 * y + 1)];
+            sum: f64 = 0;
+            for p: in four { sum += f64.from(p) if T.kind == .int else f64.from(p.g) }
+            value := f64.from(got) if T.kind == .int else f64.from(got.g);
+            try expect(near(value, sum / 4.0, 1e-6 if T == RgbaFloat else 0.5));
+        }
+    }
+    plain := pic&.at(3, 4);
+    for p: in pic.pixels { p* = plain }
+    for (width:, height:) in [(u32.from(7), u32.from(5)), (u32.from(64), u32.from(3)), (u32.from(90), u32.from(80))] {
+        made := image.resize(a, pic&, width, height).ok orelse return .{ .test = .failed };
+        defer made mut&.drop(a);
+        for p: in made.pixels {
+            if T == RgbaFloat { try expect(near(f64.from(p*.r), f64.from(plain.r), 1e-6)) } else { try expect(p* == plain) }
+        }
+    }
+    return .ok;
+};
+
+test_resized := proc() -> Result(Error) {
+    try halved(u8);
+    try halved(u16);
+    try halved(Rgba);
+    try halved(Rgba16);
+    return halved(RgbaFloat);
+};
+
+// ---- limits and memory
+
+// The limit is of 4 bytes a pixel, so one of light counts as four.
+test_limits := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    bytes := file("images/deep_interlaced.png");        // 31 x 19
+    n: u64 = 31 * 19;
+    try expect(image.decode_as(u8, a, bytes, .{ .max_pixels = n - 1 }).err == .too_large);
+    try expect(image.decode_as(RgbaFloat, a, bytes, .{ .max_pixels = 4 * n - 1 }).err == .too_large);
+    try expect(image.png.open(a, bytes, .{ .max_pixels = 2 * n - 1 }).err == .too_large);
+    small := image.decode_as(u8, a, bytes, .{ .max_pixels = n }).ok orelse return .{ .test = .failed };
+    small mut&.drop(a);
+    light := image.decode_as(RgbaFloat, a, bytes, .{ .max_pixels = 4 * n }).ok orelse return .{ .test = .failed };
+    light mut&.drop(a);
+    return .ok;
+};
+
+runs_out := proc(T: type, bytes: *[]u8) -> Result(Error) {
+    n: usize = 0;
+    while true {
+        few := std.heap.FailingAllocator.new(std.testing.allocator, n);
+        a := few mut&.allocator();
+        switch image.decode_as(T, a, bytes) {
+            .ok => pic: do {
+                made := pic;
+                made mut&.drop(a);
+                break;
+            }
+            .err => e: do { try expect(e == .out_of_memory) }
+        }
+        n += 1;
+    }
+    return expect(n > 0);
+};
+
+test_out_of_memory := proc() -> Result(Error) {
+    try runs_out(u16, file("images/deep_interlaced.png"));
+    try runs_out(Rgba16, file("images/deep_rgb.png"));
+    try runs_out(u8, file("images/rotated.jpg"));
+    try runs_out(RgbaFloat, file("images/flat.hdr"));
+    try runs_out(u16, file("images/alpha_lossless.webp"));
+    few := std.heap.FailingAllocator.new(std.testing.allocator, 2);
+    a := few mut&.allocator();
+    return expect(image.png.open(a, file("images/deep_interlaced.png")).err == .out_of_memory);
+};

@@ -22,6 +22,11 @@ never does.
   as fast as before, lossy WebPs in 60 % of the time.
 - **JPEGs are read in two thirds of the time**, which is about what
   libjpeg-turbo takes: a 12-megapixel photo in 60 ms, a progressive one in 130.
+- **Pictures in the pixels you ask for**: `image.decode_as(u16, a, bytes)` keeps
+  all of a 16-bit PNG, `Rgba16` and `u8` are there too, and `RgbaFloat` is linear
+  light. `png.encode` writes 16 bits for the pixels that have them, `image.convert`
+  makes one kind of another, and `image.info` says a file's `.bits`. A JPEG's
+  brightness alone (`u8`) takes half the time of its colours.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.
@@ -29,6 +34,11 @@ never does.
   `image.jpeg.encode(a, pic&, .{ .quality = 75 })`.
 - **Breaks code:** `image.deflate` is gone: `std.compress.zlib.compress(a, bytes)`
   and `std.compress.flate.compress(a, bytes)` do the same.
+- **Breaks code:** `image.FloatImage`, `hdr.decode_float` and `hdr.encode_float`
+  are gone. A picture of light is an `ImageOf(RgbaFloat)`, with opacity:
+  `image.decode_as(image.RgbaFloat, a, bytes)` and `image.hdr.encode(a, pic&)`.
+- 16 bits become 8 by rounding, not by leaving out the lower ones, and
+  `png.begin`'s grey kinds write a colour's brightness, not its red.
 - `image.info` gives the size of any picture, also of one too large to decode.
 - Fixed: a PNG whose data don't fit its size, a GIF or WebP with many small
   frames, and a Vorbis file with huge codebooks could take many gigabytes. An

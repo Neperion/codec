@@ -351,4 +351,74 @@ for name, kw in [("anim_lossless", {"lossless": True}), ("anim_lossy", {"quality
     moving[0].save(path, save_all=True, append_images=moving[1:], duration=[50, 80, 120, 200], loop=3, **kw)
     frames = [f.convert("RGBA").tobytes() for f in ImageSequence.Iterator(Image.open(path))]
     open(path + ".rgba", "wb").write(b"".join(frames))
+# PNGs of 16 bits, written here by hand (Pillow only reads the grey ones):
+# every colour type, interlaced, with a see-through colour, each row with
+# another filter; beside each its pixels as 16-bit RGBA, low byte first
+# (tests/pixels_test.nox). ImageMagick must read the same.
+import random, struct, zlib
+def paeth(a, b, c):
+    p = a + b - c
+    return min((abs(p - a), 0, a), (abs(p - b), 1, b), (abs(p - c), 2, c))[2]
+def filtered(rows, step):
+    out, above = b"", None
+    for y, row in enumerate(rows):
+        above = above or bytes(len(row))
+        kind = y % 5
+        line = bytearray([kind])
+        for i, v in enumerate(row):
+            a = row[i - step] if i >= step else 0
+            c = above[i - step] if i >= step else 0
+            line.append((v - [0, a, above[i], (a + above[i]) // 2, paeth(a, above[i], c)][kind]) & 255)
+        out += bytes(line)
+        above = row
+    return out
+def deep_png(name, color, depth, pixels, w, h, key=None, interlaced=False):
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    def pack(some):
+        flat = [v for p in some for v in p]
+        if depth == 16: return struct.pack(f">{len(flat)}H", *flat)
+        if depth == 8: return bytes(flat)
+        flat += [0] * (-len(flat) % (8 // depth))
+        return bytes(sum(v << (8 - depth - i * depth) for i, v in enumerate(flat[k:k + 8 // depth])) for k in range(0, len(flat), 8 // depth))
+    passes = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] if interlaced else [(0, 0, 1, 1)]
+    data = b""
+    for x0, y0, dx, dy in passes:
+        rows = [pack([pixels[y * w + x] for x in range(x0, w, dx)]) for y in range(y0, h, dy)]
+        if rows and rows[0]: data += filtered(rows, max(channels * depth // 8, 1))
+    chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    file = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, color, 0, 0, interlaced))
+    if key: file += chunk(b"tRNS", struct.pack(f">{len(key)}H", *key))
+    file += chunk(b"IDAT", zlib.compress(data, 9)) + chunk(b"IEND", b"")
+    path = os.path.join(here, name + ".png")
+    open(path, "wb").write(file)
+    want = []
+    for p in pixels:
+        q = [v * (65535 // ((1 << depth) - 1)) for v in p]
+        opacity = q[-1] if color in (4, 6) else 0 if key and tuple(p) == tuple(key) else 65535
+        want += (q[:3] if color in (2, 6) else [q[0]] * 3) + [opacity]
+    want = struct.pack(f"<{len(want)}H", *want)
+    open(path + ".rgba16", "wb").write(want)
+    read = subprocess.run(["convert", path, "-colorspace", "sRGB", "-type", "TrueColorAlpha", "-depth", "16", "-endian", "LSB", "RGBA:-"], capture_output=True).stdout
+    assert read == want, name
+dice = random.Random(16)
+w, h = 31, 19
+colour = [(x * 2000 + y * 7, 65535 - y * 3300 - x, dice.randrange(65536), x * y * 113 + 5) for y in range(h) for x in range(w)]
+heights = [(30000 + x * 137 - y * 211 + dice.randrange(40),) for y in range(h) for x in range(w)]
+deep_png("deep_grey", 0, 16, heights, w, h)
+deep_png("deep_grey_key", 0, 16, heights, w, h, key=heights[40])
+deep_png("deep_grey_alpha", 4, 16, [p[2:] for p in colour], w, h)
+deep_png("deep_rgb", 2, 16, [p[:3] for p in colour], w, h)
+deep_png("deep_rgb_key", 2, 16, [p[:3] for p in colour], w, h, key=colour[77][:3])
+deep_png("deep_rgba", 6, 16, colour, w, h)
+deep_png("deep_interlaced", 6, 16, colour, w, h, interlaced=True)
+few = [(v[2] >> 14,) for v in colour]
+deep_png("two_bits_key", 0, 2, few, w, h, key=(2,))
+deep_png("two_bits_interlaced", 0, 2, few, w, h, interlaced=True)
+deep_png("rgb_key", 2, 8, [(p[0] >> 13, p[1] >> 13, 9) for p in colour], w, h, key=(1, 5, 9))
+# the brightness of a JPEG, as libjpeg gives it
+for name in ["photo_420", "photo_444_progressive", "gray"]:
+    pic = Image.open(os.path.join(here, name + ".jpg"))
+    pic.draft("L", pic.size)
+    assert pic.mode == "L"
+    open(os.path.join(here, name + ".jpg.grey"), "wb").write(pic.tobytes())
 print("written to", here)

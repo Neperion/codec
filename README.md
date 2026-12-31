@@ -15,11 +15,12 @@ defer clip mut&.drop(a);
 
 | | Read | Written |
 |---|---|---|
-| PNG | every colour type and depth, palettes, tRNS, interlaced | compressed, in the smallest colour layout |
+| PNG | every colour type and depth, all 16 bits of the deep ones, palettes, tRNS, interlaced | compressed, in the smallest colour layout, 8 or 16 bits |
 | JPEG | baseline and progressive, grey, YCbCr, RGB, CMYK, turned by its EXIF | baseline, any quality |
 | GIF | with its animation | |
 | WebP | lossy, lossless, opacity, animations | |
-| QOI, BMP, TGA, ICO/CUR, Radiance HDR | yes | yes |
+| Radiance HDR | as light or cut off at white | yes |
+| QOI, BMP, TGA, ICO/CUR | yes | yes |
 | WAV | PCM 8/16/24/32, float | 16-bit or float |
 | FLAC | every bit depth up to 32 | |
 | Ogg Vorbis | any channels, as libvorbis decodes it | |
@@ -53,13 +54,36 @@ defer pic mut&.drop(a);
 // pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
 file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
-sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
 small := try image.png.encode(a, pic&, .{ .level = .best });      // .fast, .default, .best
 photo := try image.jpeg.encode(a, pic&, .{ .quality = 75, .chroma = .full });   // else 90 and .half
 thumb := try image.thumbnail(a, bytes, 256);      // at most 256 pixels wide and high, in its own shape
 fixed := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
-about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
+about := try image.info(bytes);             // .width, .height, .format, .bits, .orientation: from the first bytes, nothing decoded
 ```
+
+`decode` gives 8 bits of red, green, blue and opacity a pixel. `decode_as` gives
+the pixels you name, and everything that they have room for:
+
+```nox
+heights := try image.decode_as(u16, a, bytes);              // grey, 16 bits: height maps, scans, X-rays
+sky := try image.decode_as(image.RgbaFloat, a, bytes);      // linear light, with what is brighter than white
+heights&.at(x, y)                                           // a u16
+file := try image.png.encode(a, heights&);                  // a 16-bit grey PNG
+shown := try image.convert(image.Rgba, a, heights&);        // the same picture in other pixels
+```
+
+| Pixels | |
+|---|---|
+| `Rgba` | 8 bits of red, green, blue and opacity (GPUs' RGBA8): `image.Image` |
+| `Rgba16` | 16 bits of each (RGBA16) |
+| `RgbaFloat` | linear light, 1 is white, opacity from 0 to 1 (RGBA32F) |
+| `u8`, `u16` | grey: a colour's brightness as JPEG has it |
+
+`info(bytes).bits` says whether a file has more than 8 bits. Pixels of whole
+numbers are sRGB as the file has them, so changing them to or from light undoes
+the curve or does it again, and 16 bits come back as they were. `resize`,
+`png.encode`, `jpeg.encode`, `hdr.encode` and the readers by rows below take
+any of them; the other writers take `Rgba`.
 
 An animation (GIF or WebP) comes a frame at a time, in the memory of one
 picture; a picture that doesn't move is an animation of one frame:
@@ -93,6 +117,9 @@ while true {
 }
 ```
 
+The rows come in the kind of pixels that `rows` has: `a.alloc(u16, ...)` for
+16-bit grey.
+
 All the memory is taken by `open`: a few rows, but for an interlaced PNG or a
 progressive JPEG, whose rows aren't one after the other in the file. A JPEG's
 rows come as the file has them: `d.orientation` is how its EXIF says to turn
@@ -102,7 +129,7 @@ A PNG is written the same way, so a picture of any size goes from one file to
 another in a few rows' memory:
 
 ```nox
-e := try image.png.begin(a, out mut&, d.width, d.height, .rgb);     // `out` is an io.Writer; or .rgba, .grey, .grey_alpha
+e := try image.png.begin(a, out mut&, d.width, d.height, .rgb);     // `out` is an io.Writer; or .rgba, .grey, .grey_alpha, .rgb16...
 defer e mut&.drop();
 while true {
     n := try d mut&.rows(rows);
@@ -124,8 +151,8 @@ call with an allocator its thread may use.
   larger, it is between the nearest pixels' middles (bilinear). Each
   direction goes by its own rule. Averages are of the sRGB values, weighted
   by opacity, and exact until they are rounded once, so one colour stays
-  that colour. A 12-megapixel photo to half its size: about 0.07 s
-  (-O fast).
+  that colour; of `RgbaFloat`s they are of the light itself. A
+  12-megapixel photo to half its size: about 0.07 s (-O fast).
 - `image.info` gives the size `decode` would, and the EXIF orientation it
   turns a JPEG by (5 to 8: the sides change places; `width` and `height`
   are those of the upright picture). The first 128 KB of a file are nearly
@@ -158,14 +185,16 @@ call with an allocator its thread may use.
 - ICO/CUR: PNG pictures and bitmaps with their masks (1 to 32 bits);
   `entries` lists the sizes; written with PNG pictures.
 - Radiance HDR: run-length coded (new and old) and flat rows, any
-  direction; written run-length coded from `image.FloatImage`.
-
+  direction; written run-length coded.
 - JPEG: baseline and progressive, any chroma subsampling (smoothly
   upsampled), restart markers, grey, YCbCr, RGB, CMYK and YCCK (Adobe's
   inverted ones too), turned upright by its EXIF orientation. Within 3
   levels of libjpeg's output (Pillow's), at the smaller sizes too, a
   12-megapixel photo in about 0.06 s (-O fast), a progressive one in 0.13,
-  as libjpeg-turbo takes, or 0.03 s for one an eighth as wide. Not read: arithmetic coding, lossless and 12-bit JPEG.
+  as libjpeg-turbo takes, or 0.03 s for one an eighth as wide. In grey
+  (`u8`) it takes half the time: the file has the brightness by itself, and
+  the colours aren't made. Not read: arithmetic coding, lossless and 12-bit
+  JPEG.
   A file cut short gives what there is of its picture, as libjpeg does
   (the rest grey, or coarser in a progressive one); `jpeg.decode_whole`
   refuses it with `.truncated`.
@@ -268,7 +297,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -293,6 +322,10 @@ others.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
   codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/pixels_test.nox`: every kind of pixels: 16-bit PNGs of each colour
+  type against what ImageMagick reads, a JPEG's brightness against libjpeg's,
+  each kind made of each other by its definition, all 65,536 values there and
+  back, written, by rows and resized.
 - `tests/frames_test.nox`: animations one frame at a time against all frames
   at once, cut short, and played again.
 - `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
@@ -306,6 +339,7 @@ From the repository's root:
 nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
+nox test tests/pixels_test.nox
 nox test tests/frames_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox
