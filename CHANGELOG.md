@@ -6,6 +6,9 @@ never does.
 
 ## Unreleased
 
+- **A name from another library gets codec's own**: `imread`, `stbi_loadf`,
+  `get_pixel` or `sample_rate` is an error that says what the thing is called
+  here. The list is `guesses.nox`.
 - **Every reader takes `Limits`.** `image.decode(a, bytes, .{ .max_pixels = 4_000_000 })`
   and `sound.decode(a, bytes, .{ .max_samples = ... })` refuse a file that asks
   for more with `.too_large`, before memory is taken. An animation's frames
