@@ -16,6 +16,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 CLEAR := Rgba{ .r = 0, .g = 0, .b = 0, .a = 0 };
@@ -46,26 +47,25 @@ little16 := proc(b: *[]u8, at: usize) -> u32 {
 };
 
 // The first frame.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    anim := try decode_some(a, bytes, 1);
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    anim := try decode_some(a, bytes, 1, limits);
     image := anim.frames[0]*.image;
     a.free(anim.frames);
     return image;
 };
 
 // Every frame.
-decode_frames := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Animation) {
-    return decode_some(a, bytes, 1 << 20);
+decode_frames := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Animation) {
+    return decode_some(a, bytes, usize.max, limits);
 };
 
-decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageError, Animation) {
+decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> Result(ImageError, Animation) {
     if bytes.len < 13 or !(bytes.starts_with("GIF87a"&) or bytes.starts_with("GIF89a"&)) {
         return .unknown_format;
     }
     width := little16(bytes, 6);
     height := little16(bytes, 8);
     if width == 0 or height == 0 { return .{ .corrupt = "a GIF of no size"& } }
-    if u64.from(width) * u64.from(height) > 1 << 28 { return .too_large }
     flags := bytes[10]*;
     at: usize = 13;
     global: [256]Rgba = [CLEAR].repeat(256);
@@ -77,7 +77,8 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
         at += global_size * 3;
     }
     frames := std.List(Frame){ };
-    canvas := try Image.new(a, width, height);
+    canvas := try Image.new(a, width, height, limits);
+    made: u64 = 0;                  // the pixels of the frames so far
     for p: in canvas.pixels { p* = CLEAR }
     saved: ?Image = null;           // the canvas before a frame that restores it (disposal 3)
     loops: u32 = 1;
@@ -157,6 +158,11 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
         }
         min_code := bytes[at]*;
         at += 1;
+        made += u64.from(canvas.pixels.len);
+        if !limits.allow(made) or !limits.allow(u64.from(w) * u64.from(h)) {
+            failed = .too_large;
+            break;
+        }
         indices := std.mem.empty(u8);
         if a.alloc(u8, usize.from(w) * usize.from(h)).ok => got: {
             indices = got;
@@ -175,7 +181,12 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
         }
         if disposal == 3 {
             if saved == null {
-                if Image.new(a, width, height).ok => s: { saved = s }
+                if Image.new(a, width, height, limits).ok => s: {
+                    saved = s;
+                } else {
+                    failed = .out_of_memory;
+                    break;
+                }
             }
             if saved? => s: { std.mem.copy(s.pixels, canvas.pixels) }
         }
@@ -187,13 +198,15 @@ decode_some := proc(a: Allocator, bytes: *[]u8, most: usize) -> Result(ImageErro
                 dx := x + col;
                 if dx >= width { continue }
                 i := indices[usize.from(row) * usize.from(w) + usize.from(col)]*;
-                if transparent? => t: { if i == t { continue } }
+                if transparent? => t: {
+                    if i == t { continue }
+                }
                 canvas.pixels[usize.from(dy) * usize.from(width) + usize.from(dx)]* = palette[usize.from(i)];
             }
         }
         // the frame: a copy of the canvas
         copy := canvas;
-        if Image.new(a, width, height).ok => got: {
+        if Image.new(a, width, height, limits).ok => got: {
             copy = got;
         } else {
             failed = .out_of_memory;

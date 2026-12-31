@@ -8,7 +8,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,19 +30,45 @@ jobs:
         id: nox-cache
         with:
           path: nox/bin
-          key: nox-${{ runner.os }}-${{ steps.nox.outputs.sha }}
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Put gcc on the PATH
+        if: runner.os == 'Windows'
+        run: echo '${{ runner.temp }}\msys64\ucrt64\bin' >> "$GITHUB_PATH"
       - name: Build Nox
-        if: steps.nox-cache.outputs.cache-hit != 'true'
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
         run: cd nox && sh bootstrap/build.sh
+      - name: Build Nox (Windows)
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: cmd
+        run: cd nox && bootstrap\build.cmd --from seed
       - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+        if: runner.os != 'Windows'
+      - run: echo '${{ github.workspace }}\nox\bin' >> "$GITHUB_PATH"
+        if: runner.os == 'Windows'
       - name: Tests
         working-directory: codec
         run: |
           nox run tests/image_test.nox
           nox run tests/sound_test.nox
           nox test tests/decoders_fuzz.nox
+          nox test tests/memory_test.nox
           nox run -O safe tests/sizes_test.nox
+      - name: Tests, optimized
+        working-directory: codec
+        run: |
+          nox run -O fast tests/image_test.nox
+          nox run -O fast tests/sound_test.nox
+      - name: Quality bar
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: codec
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos --target aarch64-linux --target wasm32-wasi
       - name: Damaged sizes where a usize has 32 bits
+        if: matrix.os == 'ubuntu-latest'
         working-directory: codec
         run: |
           v=v52.0.1
@@ -44,13 +77,8 @@ jobs:
           mkdir -p /tmp/wasmtime && tar xJf /tmp/wasmtime.tar.xz -C /tmp/wasmtime --strip-components=1
           export PATH="/tmp/wasmtime:$PATH"
           nox run --target wasm32-wasi -O safe tests/sizes_test.nox
-      - name: Tests, optimized
-        working-directory: codec
-        run: |
-          nox run -O fast tests/image_test.nox
-          nox run -O fast tests/sound_test.nox
       - name: Search for files a decoder fails on
         # (once a week: what it finds has nothing to do with a push)
-        if: github.event_name == 'schedule'
+        if: github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
         working-directory: codec
         run: nox test tests/decoders_fuzz.nox --fuzz=2m

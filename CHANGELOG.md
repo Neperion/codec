@@ -1,0 +1,34 @@
+# Changelog
+
+codec has no version yet. From 0.1.0 on it follows semantic versioning with
+the 0.x rule: a minor version (0.1 -> 0.2) may break code, a patch version
+never does.
+
+## Unreleased
+
+- **Every reader takes `Limits`.** `image.decode(a, bytes, .{ .max_pixels = 4_000_000 })`
+  and `sound.decode(a, bytes, .{ .max_samples = ... })` refuse a file that asks
+  for more with `.too_large`, before memory is taken. An animation's frames
+  count together. Without them a file gets at most 2^28 pixels or samples, a
+  gigabyte (for sounds it was four).
+- **PNGs can be read by rows**: `image.png.open`, as `image.jpeg.open`.
+  `image.png.decode` is 1.6 to 2 times as fast as it was, in less than half
+  the memory.
+- **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
+  and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
+  gives a whole JPEG at a half, a quarter or an eighth.
+- **Breaks code:** `encode_with` is gone; `encode` takes the options:
+  `image.jpeg.encode(a, pic&, .{ .quality = 75 })`.
+- `image.info` gives the size of any picture, also of one too large to decode.
+- Fixed: a PNG whose data don't fit its size, a GIF or WebP with many small
+  frames, and a Vorbis file with huge codebooks could take many gigabytes. An
+  HDR file with an endless run made the program panic. When memory ran out, a
+  WebP said that it was damaged, and a GIF went on with a wrong frame.
+
+## 30 December 2026
+
+- Pictures and sounds moved here from [media](https://github.com/Neperion/media),
+  which has them as `media.image` and `media.sound`.
+- JPEGs by rows and at smaller sizes: `image.jpeg.open`. Reading one is
+  about 2.6 times as fast as it was in media.
+- Sounds a piece at a time, with exact jumps: `sound.open`.

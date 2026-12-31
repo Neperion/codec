@@ -10,14 +10,16 @@ deflate := import("deflate.nox");
 
 export {
     decode,
+    open,
+    Decoder,
     encode,
-    encode_with,
     Options,
 }
 
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 SIGNATURE := "\x89PNG\r\n\x1a\n";
@@ -55,17 +57,115 @@ channels_of := proc(color: u8) -> usize {
     }
 };
 
+// The seven passes of an interlaced picture (Adam7): the first pixel's
+// column and row, and the steps to the next ones.
+PASSES: [7][4]u32 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
+
+// The columns and rows of a pass.
+pass_size := proc(h: Header, p: [4]u32) -> (u32, u32) {
+    if p[0] >= h.width or p[1] >= h.height { return (0, 0) }
+    return ((h.width - p[0] - 1) / p[2] + 1, (h.height - p[1] - 1) / p[3] + 1);
+};
+
+// The bytes of a row of `width` pixels, with its filter.
+Header.row_bytes := proc(self: Self, width: u32) -> u64 {
+    return (u64.from(width) * u64.from(channels_of(self.color)) * u64.from(self.depth) + 7) / 8 + 1;
+};
+
+// Rows are decompressed about this many bytes at a time: many enough that
+// the 32 KB which are kept between two times cost little, few enough to stay
+// in the processor's cache.
+BATCH: u64 = 128 * 1024;
+
+// What turns the file's IDAT chunks into the rows' bytes. It stays where it
+// was made, as its parts point to each other.
+Flow := struct {
+    bytes: *[]u8,
+    at: usize,                  // the next chunk (`begin` checked them all)
+    chunk: *[]u8,               // what is left of this one
+    input: std.io.Reader,
+    inflate: compress.zlib.Decompressor,
+    buffer: [4096]u8,
+};
+
+flow_read := proc(r: *mut std.io.Reader, dest: *mut []u8) -> Result(std.io.ReadError, usize) {
+    f := (*mut Flow).from(r*.ctx);
+    while f*.chunk.len == 0 {
+        len := usize.from(big32(f*.bytes, f*.at));
+        kind := f*.bytes[f*.at + 4..f*.at + 8];
+        if kind.eq("IEND"&) { return 0 }
+        if kind.eq("IDAT"&) { f*.chunk = f*.bytes[f*.at + 8..f*.at + 8 + len] }
+        f*.at += 12 + len;
+    }
+    n := std.math.min(dest.len, f*.chunk.len);
+    std.mem.copy(dest, f*.chunk[..n]);
+    f*.chunk = f*.chunk[n..];
+    return n;
+};
+
+flow_vtable := std.io.ReaderVTable{ .read = flow_read& };
+
+// A picture read a few rows at a time: `open`.
+Decoder := struct {
+    width: u32,
+    height: u32,
+    row: u32 = 0,                       // rows given so far
+    a: Allocator,
+    header: Header,
+    palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256),
+    key: ?[3]u16 = null,                // tRNS for grey and RGB: the colour that is see-through
+    flow: ?*mut Flow = null,
+    lines: *mut []u8 = std.mem.empty(u8),       // the row above, then those to come, each after its filter
+    next: usize = 0,                    // where in `lines` the next row is,
+    end: usize = 0,                     // and where they end
+    left: u32 = 0,                      // rows of this pass still compressed
+    row_size: usize = 0,              // the bytes of one of them, with its filter
+    whole: *mut []Rgba = std.mem.empty(Rgba),   // an interlaced picture: its last pass has pixels in every other row
+    failed: ?ImageError = null,
+};
+
+// Begins to read a picture, whose rows then come out of `Decoder.rows`.
+// `bytes` must stay as long as the decoder does; `drop` frees it.
+//
+//     d := try png.open(a, bytes);
+//     defer d mut&.drop();
+//     row := try a.alloc(Rgba, usize.from(d.width));
+//     while try d mut&.rows(row) > 0 { ... }
+open := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Decoder) {
+    d := try begin(a, bytes, limits);
+    if d.header.interlaced {
+        if a.alloc(Rgba, usize.from(d.width) * usize.from(d.height)).ok => pixels: {
+            d.whole = pixels;
+        } else {
+            d mut&.drop();
+            return .out_of_memory;
+        }
+    }
+    return d;
+};
+
 // Reads a PNG picture; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    d := try begin(a, bytes, limits);
+    defer d mut&.drop();
+    image := try Image.new(a, d.width, d.height, limits);
+    if (d mut&.all(image.pixels)).err => e: {
+        image mut&.drop(a);
+        return e;
+    }
+    return image;
+};
+
+// All but the pixels: the chunks, each with its checksum right, and room for
+// the first rows.
+begin := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageError, Decoder) {
     if !bytes.starts_with(SIGNATURE&) {
         return .unknown_format;
     }
     header: ?Header = null;
-    palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256);
+    d := Decoder{ .width = 0, .height = 0, .a = a, .header = .{ .width = 0, .height = 0, .depth = 8, .color = 0, .interlaced = false } };
     palette_size: usize = 0;
-    key: ?[3]u16 = null;                // tRNS for grey and RGB: the colour that is see-through
-    data := std.List(u8){ };
-    defer data mut&.drop(a);
+    data: u64 = 0;                      // the bytes of the IDAT chunks
     at := SIGNATURE.len;
     ended := false;
     while !ended {
@@ -101,25 +201,28 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
             if !depth_allowed(h.color, h.depth) {
                 return .{ .corrupt = "a PNG bit depth its colour type doesn't allow"& };
             }
+            if !limits.allow(u64.from(h.width) * u64.from(h.height)) {
+                return .too_large;
+            }
             header = h;
         } else if kind.eq("PLTE"&) {
             palette_size = std.math.min(len / 3, 256);
             for i: in 0..palette_size {
-                palette[i] = .{ .r = body[i * 3]*, .g = body[i * 3 + 1]*, .b = body[i * 3 + 2]*, .a = 255 };
+                d.palette[i] = .{ .r = body[i * 3]*, .g = body[i * 3 + 1]*, .b = body[i * 3 + 2]*, .a = 255 };
             }
         } else if kind.eq("tRNS"&) {
             if header? => h: {
                 if h.color == 3 {
-                    for i: in 0..std.math.min(len, 256) { palette[i].a = body[i]* }
+                    for i: in 0..std.math.min(len, 256) { d.palette[i].a = body[i]* }
                 } else if h.color == 0 and len >= 2 {
                     v := u16.from(body[0]*) << 8 | u16.from(body[1]*);
-                    key = [v, v, v];
+                    d.key = [v, v, v];
                 } else if h.color == 2 and len >= 6 {
-                    key = [u16.from(body[0]*) << 8 | u16.from(body[1]*), u16.from(body[2]*) << 8 | u16.from(body[3]*), u16.from(body[4]*) << 8 | u16.from(body[5]*)];
+                    d.key = [u16.from(body[0]*) << 8 | u16.from(body[1]*), u16.from(body[2]*) << 8 | u16.from(body[3]*), u16.from(body[4]*) << 8 | u16.from(body[5]*)];
                 }
             }
         } else if kind.eq("IDAT"&) {
-            data mut&.extend(a, body).ok orelse return .out_of_memory;
+            data += u64.from(len);
         } else if kind.eq("IEND"&) {
             ended = true;
         } else if kind[0]* & 0x20 == 0 {
@@ -130,93 +233,217 @@ decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
     if h.color == 3 and palette_size == 0 {
         return .{ .corrupt = "a paletted PNG without a palette"& };
     }
-    raw := compress.zlib.decompress(a, data.elems).ok orelse return .{ .corrupt = "a PNG whose image data doesn't decompress"& };
-    defer a.free(raw);
-    image := try Image.new(a, h.width, h.height);
-    channels := channels_of(h.color);
-    bits := channels * usize.from(h.depth);
-    step := std.math.max(bits / 8, 1);              // bytes between a byte and the same one of the pixel before
-    // a row's bytes, and the row before it (zeros above the first)
-    widest := (usize.from(h.width) * bits + 7) / 8;
-    rows := a.alloc(u8, widest * 2).ok orelse return dropped(a, image mut&, .out_of_memory);
-    defer a.free(rows);
-    // Adam7's seven passes, or one pass over every pixel
-    PASSES: [7][4]u32 = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]];
-    passes: usize = 7 if h.interlaced else 1;
-    at = 0;
-    for pass: usize in 0..passes {
-        p: [4]u32 = PASSES[pass] if h.interlaced else [0, 0, 1, 1];
-        if p[0] >= h.width or p[1] >= h.height {
-            continue;
+    d.header = h;
+    d.width = h.width;
+    d.height = h.height;
+    // DEFLATE makes at most 258 bytes of 2 bits: fewer than the picture has
+    // are found out here, before its memory is taken
+    needed: u64 = 0;
+    if h.interlaced {
+        for p: in PASSES& {
+            (columns:, rows:) = pass_size(h, p*);
+            if columns > 0 { needed += h.row_bytes(columns) * u64.from(rows) }
         }
-        pw := (h.width - p[0] + p[2] - 1) / p[2];
-        ph := (h.height - p[1] + p[3] - 1) / p[3];
-        row_bytes := (usize.from(pw) * bits + 7) / 8;
-        prev := rows[widest..widest + row_bytes];
-        cur := rows[0..row_bytes];
-        std.mem.set(prev, 0);
-        for y: in 0..ph {
-            if at + 1 + row_bytes > raw.len {
-                return dropped(a, image mut&, .truncated);
+    } else {
+        needed = h.row_bytes(h.width) * u64.from(h.height);
+    }
+    if needed / 1032 > data { return .truncated }
+    // the row above, and those of a batch
+    row := h.row_bytes(h.width);
+    room := row * (1 + std.math.min(std.math.max(BATCH / row, 1), u64.from(h.height)));
+    if room > u64.from(usize.max) { return .out_of_memory }
+    flow := a.create(Flow).ok orelse return .out_of_memory;
+    flow*.bytes = bytes;
+    flow*.at = SIGNATURE.len;
+    flow*.chunk = ""&;
+    flow*.input = .{ .vtable = flow_vtable&, .ctx = usize.from(flow), .buffer = flow*.buffer mut& };
+    flow*.inflate mut&.init(flow*.input mut&);
+    d.flow = flow;
+    if a.alloc(u8, usize.from(room)).ok => lines: {
+        d.lines = lines;
+    } else {
+        d mut&.drop();
+        return .out_of_memory;
+    }
+    d mut&.begin_pass(h.width, h.height);
+    return d;
+};
+
+// Frees what the decoder holds (not `bytes`).
+Decoder.drop := proc(this: *mut Self) {
+    if this*.flow? => flow: { this*.a.destroy(flow) }
+    if this*.lines.len > 0 { this*.a.free(this*.lines) }
+    if this*.whole.len > 0 { this*.a.free(this*.whole) }
+    this* = undefined;
+};
+
+// The next rows, from the top, into `out`: as many whole ones as fit.
+// Returns how many, 0 after the last. A damaged file gives the rows before
+// the damage, then its error.
+Decoder.rows := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError, usize) {
+    w := usize.from(this*.width);
+    most := std.math.min(out.len / w, usize.from(this*.height - this*.row));
+    if this*.header.interlaced and this*.row == 0 and this*.failed == null {
+        if (this.passes(this*.whole)).err => e: { this*.failed = e }
+    }
+    if this*.failed? => e: { return e }
+    if this*.header.interlaced {
+        from := usize.from(this*.row) * w;
+        std.mem.copy(out, this*.whole[from..from + most * w]);
+        this*.row += u32.truncate(most);
+        return most;
+    }
+    for y: in 0..most {
+        switch this.line() {
+            .ok => line: do { this.convert(line, out[y * w..(y + 1) * w]) }
+            .err => e: do {
+                this*.failed = e;
+                if y > 0 { return y }
+                return e;
             }
-            filter := raw[at]*;
-            line := raw[at + 1..at + 1 + row_bytes];
-            at += 1 + row_bytes;
-            if !unfilter(filter, line, prev, cur, step) {
-                return dropped(a, image mut&, .{ .corrupt = "a PNG row with an unknown filter"& });
+        }
+        this*.row += 1;
+    }
+    if most > 0 and this*.row == this*.height { this.finish() }
+    return most;
+};
+
+// The whole picture into `out`.
+Decoder.all := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError) {
+    if this*.header.interlaced {
+        return this.passes(out);
+    }
+    w := usize.from(this*.width);
+    while usize.from(this*.row) * w < out.len {
+        _ = try this.rows(out[usize.from(this*.row) * w..]);
+    }
+    if this*.failed? => e: { return e }
+    return .ok;
+};
+
+// The seven passes of an interlaced picture into `out`.
+Decoder.passes := proc(this: *mut Self, out: *mut []Rgba) -> Result(ImageError) {
+    h := this*.header;
+    for p: in PASSES& {
+        (columns:, rows:) = pass_size(h, p*);
+        if columns == 0 { continue }
+        this.begin_pass(columns, rows);
+        for y: in 0..rows {
+            line := try this.line();
+            row := out[usize.from(p*[1] + y * p*[3]) * usize.from(h.width)..];
+            for x: in 0..columns {
+                row[usize.from(p*[0] + x * p*[2])]* = pixel(line, usize.from(x), h, this*.palette&, this*.key);
             }
-            yy := p[1] + y * p[3];
-            for x: in 0..pw {
-                xx := p[0] + x * p[2];
-                image.pixels[usize.from(yy) * usize.from(h.width) + usize.from(xx)]* = pixel(cur, usize.from(x), h, palette&, key);
-            }
-            std.mem.copy(prev, cur);
         }
     }
-    return image;
+    this.finish();
+    if this*.failed? => e: { return e }
+    return .ok;
 };
 
-dropped := proc(a: Allocator, image: *mut Image, e: ImageError) -> ImageError {
-    image.drop(a);
-    return e;
+// Before the first row of `rows` ones of `columns` pixels: the row above it
+// counts as zeros.
+Decoder.begin_pass := proc(this: *mut Self, columns: u32, rows: u32) {
+    this*.row_size = usize.from(this*.header.row_bytes(columns));
+    this*.left = rows;
+    this*.next = this*.row_size;
+    this*.end = this*.row_size;
+    std.mem.set(this*.lines[..this*.row_size], 0);
 };
 
-// Undoes a row's filter into `cur`; false for a filter that doesn't exist.
-unfilter := proc(filter: u8, line: *[]u8, prev: *[]u8, cur: *mut []u8, step: usize) -> bool {
+// The next row's bytes, its filter undone.
+Decoder.line := proc(this: *mut Self) -> Result(ImageError, *[]u8) {
+    size := this*.row_size;
+    lines := this*.lines;
+    if this*.next == this*.end {
+        // as many more as there is room for, after the last one
+        std.mem.copy(lines, lines[this*.end - size..this*.end]);
+        rows := std.math.min(lines.len / size - 1, usize.from(this*.left));
+        this*.next = size;
+        this*.end = size;
+        while this*.end < size * (rows + 1) {
+            n := this*.flow?*.inflate mut&.read(lines[this*.end..size * (rows + 1)]).ok orelse return UNREADABLE;
+            if n == 0 { return .truncated }
+            this*.end += n;
+        }
+        this*.left -= u32.truncate(rows);
+    }
+    at := this*.next;
+    line := lines[at + 1..at + size];
+    step := std.math.max(channels_of(this*.header.color) * usize.from(this*.header.depth) / 8, 1);
+    if !unfilter(lines[at]*, line, lines[at + 1 - size..at], step) {
+        return .{ .corrupt = "a PNG row with an unknown filter"& };
+    }
+    this*.next = at + size;
+    return line;
+};
+
+UNREADABLE := ImageError{ .corrupt = "a PNG whose image data doesn't decompress"& };
+
+// After the last row: the data's checksum.
+Decoder.finish := proc(this: *mut Self) {
+    more: [1]u8 = undefined;
+    if this*.flow?*.inflate mut&.read(more mut&) == .err { this*.failed = UNREADABLE }
+};
+
+// Undoes a row's filter, given the row above; false for a filter that doesn't
+// exist. `step`: from a byte to the same one of the next pixel.
+unfilter := proc(filter: u8, line: *mut []u8, above: *[]u8, step: usize) -> bool {
     using u8.wrapping;
     switch filter {
-        0 do { std.mem.copy(cur, line) }
+        0 do { }
         1 do {
-            for i: in 0..line.len {
-                left := cur[i - step]* if i >= step else 0;
-                cur[i]* = add(line[i]*, left);
-            }
+            for i: in step..line.len { line[i]* = add(line[i]*, line[i - step]*) }
         }
         2 do {
-            for i: in 0..line.len { cur[i]* = add(line[i]*, prev[i]*) }
+            for b: in line, up: in above { b* = add(b*, up*) }
         }
         3 do {
-            for i: in 0..line.len {
-                left := u16.from(cur[i - step]*) if i >= step else 0;
-                cur[i]* = add(line[i]*, u8.truncate((left + u16.from(prev[i]*)) / 2));
+            for i: in 0..std.math.min(step, line.len) { line[i]* = add(line[i]*, above[i]* / 2) }
+            for i: in step..line.len {
+                line[i]* = add(line[i]*, u8.truncate((u32.from(line[i - step]*) + u32.from(above[i]*)) / 2));
             }
         }
         4 do {
-            for i: in 0..line.len {
-                left := i16.from(cur[i - step]*) if i >= step else 0;
-                up := i16.from(prev[i]*);
-                corner := i16.from(prev[i - step]*) if i >= step else 0;
-                guess := left + up - corner;
-                pa := std.math.abs(guess - left);
-                pb := std.math.abs(guess - up);
-                pc := std.math.abs(guess - corner);
+            for i: in 0..std.math.min(step, line.len) { line[i]* = add(line[i]*, above[i]*) }
+            for i: in step..line.len {
+                left := i32.from(line[i - step]*);
+                up := i32.from(above[i]*);
+                corner := i32.from(above[i - step]*);
+                pa := std.math.abs(up - corner);
+                pb := std.math.abs(left - corner);
+                pc := std.math.abs(left + up - corner - corner);
                 pick := left if pa <= pb and pa <= pc else up if pb <= pc else corner;
-                cur[i]* = add(line[i]*, u8.truncate(u16.bitcast(pick)));
+                line[i]* = add(line[i]*, u8.truncate(u32.bitcast(pick)));
             }
         }
         else { return false }
     }
     return true;
+};
+
+// A row's bytes as pixels: the usual layouts each in a loop of its own.
+Decoder.convert := proc(this: *Self, line: *[]u8, out: *mut []Rgba) {
+    h := this*.header;
+    if h.depth == 8 and this*.key == null {
+        switch h.color {
+            0 do {
+                for p: in out, g: in line { p* = .{ .r = g*, .g = g*, .b = g*, .a = 255 } }
+            }
+            2 do {
+                for p: in out, i: in 0.. { p* = .{ .r = line[i * 3]*, .g = line[i * 3 + 1]*, .b = line[i * 3 + 2]*, .a = 255 } }
+            }
+            3 do {
+                for p: in out, i: in line { p* = this*.palette[i*] }
+            }
+            4 do {
+                for p: in out, i: in 0.. { p* = .{ .r = line[i * 2]*, .g = line[i * 2]*, .b = line[i * 2]*, .a = line[i * 2 + 1]* } }
+            }
+            else { std.mem.copy(std.mem.mut_bytes_of(out), line) }
+        }
+        return;
+    }
+    for p: in out, x: in 0.. { p* = pixel(line, x, h, this*.palette&, this*.key) }
 };
 
 // Sample `i` of a row (of `depth` bits), scaled to 16 bits.
@@ -248,7 +475,9 @@ raw_sample := proc(row: *[]u8, i: usize, depth: u8) -> u16 {
 };
 
 pixel := proc(row: *[]u8, x: usize, h: Header, palette: *[256]Rgba, key: ?[3]u16) -> Rgba {
-    hi := proc(v: u16) -> u8 { return u8.truncate(v >> 8); };
+    hi := proc(v: u16) -> u8 {
+        return u8.truncate(v >> 8);
+    };
     switch h.color {
         0 do {
             g := sample(row, x, h.depth);
@@ -311,16 +540,13 @@ Out.finish := proc(this: *mut Self, start: usize) {
 Options := struct { level: deflate.Level = .default };
 
 // The picture as a PNG, allocated with `a`.
-encode := proc(a: Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
-    return encode_with(a, image, .{ });
-};
-
+//
 // The smallest layout the pixels allow: a palette when they have at most
 // 256 colours (and they aren't all grey), grey when every pixel is, no
 // opacity channel when every pixel is opaque. Each row gets the filter
 // whose bytes sum smallest (as signed values), as libpng picks them;
 // palette rows stay unfiltered.
-encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(ImageError, *mut []u8) {
+encode := proc(a: Allocator, image: *Image, options: Options = .{ }) -> Result(ImageError, *mut []u8) {
     if image*.width == 0 or image*.height == 0 {
         return .{ .unsupported = "PNG pictures are at least 1 pixel across"& };
     }
@@ -448,6 +674,7 @@ encode_with := proc(a: Allocator, image: *Image, options: Options) -> Result(Ima
     }
     data := deflate.zlib(a, rows, options.level)? orelse return .out_of_memory;
     defer a.free(data);
+    if data.len > usize.from(i32.max) { return .too_large }     // (what a chunk can hold)
     // see-through palette entries (they come first)
     alphas: usize = 0;
     if indexed {

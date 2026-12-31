@@ -14,6 +14,7 @@ export {
 
 Sound := types.Sound;
 SoundError := types.SoundError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 le16 := proc(b: *[]u8, at: usize) -> u32 {
@@ -25,10 +26,10 @@ le32 := proc(b: *[]u8, at: usize) -> u32 {
 };
 
 // Reads a whole WAV file; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     r := try open(a, bytes);
     defer r mut&.drop();
-    clip := try Sound.new(a, r.rate, r.channels, r.frames?);
+    clip := try Sound.new(a, r.rate, r.channels, r.frames?, limits);
     r&.convert(clip.samples, 0);
     return clip;
 };

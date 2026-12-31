@@ -30,20 +30,48 @@ I32_MIN: i32 = -0x7fff_ffff - 1;
 
 // ---------------------------------------------------------------- libopus's fixed-point macros
 
-shl := proc(a: i32, s: i32) -> i32 { return a << u32.bitcast(s); };
-shr := proc(a: i32, s: i32) -> i32 { return a >> u32.bitcast(s); };
-s16 := proc(a: i32) -> i32 { return i32.from(i16.truncate(a)); };
-smulwb := proc(a: i32, b: i32) -> i32 { return i32.truncate((i64.from(a) * i64.from(i16.truncate(b))) >> 16); };
-smlawb := proc(a: i32, b: i32, c: i32) -> i32 { return i32.truncate(i64.from(a) + ((i64.from(b) * i64.from(i16.truncate(c))) >> 16)); };
-smulww := proc(a: i32, b: i32) -> i32 { return i32.truncate((i64.from(a) * i64.from(b)) >> 16); };
-smlaww := proc(a: i32, b: i32, c: i32) -> i32 { return i32.truncate(i64.from(a) + ((i64.from(b) * i64.from(c)) >> 16)); };
-smulbb := proc(a: i32, b: i32) -> i32 { return s16(a) * s16(b); };
-smlabb := proc(a: i32, b: i32, c: i32) -> i32 { return a + s16(b) * s16(c); };
-smlabb_ovflw := proc(a: i32, b: i32, c: i32) -> i32 { return i32.wrapping.add(a, s16(b) * s16(c)); };
-smultt := proc(a: i32, b: i32) -> i32 { return (a >> 16) * (b >> 16); };
-smmul := proc(a: i32, b: i32) -> i32 { return i32.truncate((i64.from(a) * i64.from(b)) >> 32); };
-add_ovflw := proc(a: i32, b: i32) -> i32 { return i32.wrapping.add(a, b); };
-sub_ovflw := proc(a: i32, b: i32) -> i32 { return i32.wrapping.sub(a, b); };
+shl := proc(a: i32, s: i32) -> i32 {
+    return a << u32.bitcast(s);
+};
+shr := proc(a: i32, s: i32) -> i32 {
+    return a >> u32.bitcast(s);
+};
+s16 := proc(a: i32) -> i32 {
+    return i32.from(i16.truncate(a));
+};
+smulwb := proc(a: i32, b: i32) -> i32 {
+    return i32.truncate((i64.from(a) * i64.from(i16.truncate(b))) >> 16);
+};
+smlawb := proc(a: i32, b: i32, c: i32) -> i32 {
+    return i32.truncate(i64.from(a) + ((i64.from(b) * i64.from(i16.truncate(c))) >> 16));
+};
+smulww := proc(a: i32, b: i32) -> i32 {
+    return i32.truncate((i64.from(a) * i64.from(b)) >> 16);
+};
+smlaww := proc(a: i32, b: i32, c: i32) -> i32 {
+    return i32.truncate(i64.from(a) + ((i64.from(b) * i64.from(c)) >> 16));
+};
+smulbb := proc(a: i32, b: i32) -> i32 {
+    return s16(a) * s16(b);
+};
+smlabb := proc(a: i32, b: i32, c: i32) -> i32 {
+    return a + s16(b) * s16(c);
+};
+smlabb_ovflw := proc(a: i32, b: i32, c: i32) -> i32 {
+    return i32.wrapping.add(a, s16(b) * s16(c));
+};
+smultt := proc(a: i32, b: i32) -> i32 {
+    return (a >> 16) * (b >> 16);
+};
+smmul := proc(a: i32, b: i32) -> i32 {
+    return i32.truncate((i64.from(a) * i64.from(b)) >> 32);
+};
+add_ovflw := proc(a: i32, b: i32) -> i32 {
+    return i32.wrapping.add(a, b);
+};
+sub_ovflw := proc(a: i32, b: i32) -> i32 {
+    return i32.wrapping.sub(a, b);
+};
 
 rshift_round := proc(a: i32, s: i32) -> i32 {
     if s == 1 { return (a >> 1) + (a & 1) }
@@ -55,13 +83,21 @@ rshift_round64 := proc(a: i64, s: i32) -> i64 {
     return ((a >> u32.bitcast(s - 1)) + 1) >> 1;
 };
 
-sat16 := proc(a: i32) -> i32 { return math.clamp(a, -32768, 32767); };
+sat16 := proc(a: i32) -> i32 {
+    return math.clamp(a, -32768, 32767);
+};
 
-sat32 := proc(a: i64) -> i32 { return i32.truncate(math.clamp(a, i64.from(I32_MIN), i64.from(I32_MAX))); };
+sat32 := proc(a: i64) -> i32 {
+    return i32.truncate(math.clamp(a, i64.from(I32_MIN), i64.from(I32_MAX)));
+};
 
-add_sat32 := proc(a: i32, b: i32) -> i32 { return sat32(i64.from(a) + i64.from(b)); };
+add_sat32 := proc(a: i32, b: i32) -> i32 {
+    return sat32(i64.from(a) + i64.from(b));
+};
 
-sub_sat32 := proc(a: i32, b: i32) -> i32 { return sat32(i64.from(a) - i64.from(b)); };
+sub_sat32 := proc(a: i32, b: i32) -> i32 {
+    return sat32(i64.from(a) - i64.from(b));
+};
 
 limit := proc(a: i32, l1: i32, l2: i32) -> i32 {
     if l1 > l2 {
@@ -83,9 +119,13 @@ clz32 := proc(a: i32) -> i32 {
     return i32.from(math.clz(u32.bitcast(a)));
 };
 
-abs32 := proc(a: i32) -> i32 { return a if a > 0 else i32.wrapping.neg(a); };
+abs32 := proc(a: i32) -> i32 {
+    return a if a > 0 else i32.wrapping.neg(a);
+};
 
-rand := proc(seed: i32) -> i32 { return i32.wrapping.add(907633515, i32.wrapping.mul(seed, 196314165)); };
+rand := proc(seed: i32) -> i32 {
+    return i32.wrapping.add(907633515, i32.wrapping.mul(seed, 196314165));
+};
 
 ror32 := proc(a: i32, rot: i32) -> i32 {
     x := u32.bitcast(a);
@@ -237,18 +277,18 @@ Channel := struct {
     vad_flags: [3]bool = [false, false, false],
     lbrr_flag: bool = false,
     lbrr_flags: [3]bool = [false, false, false],
-    resampler: Resampler = Resampler{},
+    resampler: Resampler = Resampler{ },
     wide: bool = false,                 // the 16 kHz NLSF codebook
-    indices: Indices = Indices{},
-    cng: Cng = Cng{},
+    indices: Indices = Indices{ },
+    cng: Cng = Cng{ },
     loss_cnt: i32 = 0,
     prev_signal_type: i32 = 0,
-    plc: Plc = Plc{},
+    plc: Plc = Plc{ },
 };
 
 // silk_reset_decoder
 Channel.reset := proc(this: *mut Self) {
-    this* = Self{};
+    this* = Self{ };
     this.cng_reset();
     this.plc_reset();
 };
@@ -263,8 +303,8 @@ Decoder := struct {
     channels: usize = 1,                // of the output
     internal_channels: usize = 1,       // of the stream, set before each frame
     internal_rate: u32 = 16000,         // set before each frame
-    state: [2]Channel = [Channel{}, Channel{}],
-    stereo: Stereo = Stereo{},
+    state: [2]Channel = [Channel{ }, Channel{ }],
+    stereo: Stereo = Stereo{ },
     api_channels: usize = 0,
     prev_internal_channels: usize = 0,
     prev_decode_only_middle: bool = false,
@@ -284,14 +324,14 @@ Decoder.init := proc(this: *mut Self, channels: usize) {
 Decoder.reset := proc(this: *mut Self) {
     this*.state[0] mut&.reset();
     this*.state[1] mut&.reset();
-    this*.stereo = Stereo{};
+    this*.stereo = Stereo{ };
     this*.prev_decode_only_middle = false;
 };
 
 // ---------------------------------------------------------------- sampling rates (decoder_set_fs.c, resampler.c)
 
 Resampler.init := proc(this: *mut Self, fs_in: i32, fs_out: i32) {
-    this* = Self{};
+    this* = Self{ };
     // delay_matrix_dec for 48 kHz out
     this*.input_delay = 0 if fs_in == 8000 else (4 if fs_in == 12000 else 7);
     this*.fs_in_khz = fs_in / 1000;
@@ -349,15 +389,9 @@ Codebook := struct {
 
 codebook := proc(wide: bool) -> Codebook {
     if wide {
-        return Codebook{ .order = 16, .step_q16 = 9830, .cb1_nlsf_q8 = tables.NLSF_CB1_WB_Q8&[..],
-            .cb1_wght_q9 = tables.NLSF_CB1_WB_WGHT_Q9&[..], .cb1_icdf = tables.NLSF_CB1_ICDF_WB&[..],
-            .pred_q8 = tables.NLSF_PRED_WB_Q8&[..], .ec_sel = tables.NLSF_CB2_SELECT_WB&[..],
-            .ec_icdf = tables.NLSF_CB2_ICDF_WB&[..], .delta_min_q15 = tables.NLSF_DELTA_MIN_WB_Q15&[..] };
+        return Codebook{ .order = 16, .step_q16 = 9830, .cb1_nlsf_q8 = tables.NLSF_CB1_WB_Q8&[..], .cb1_wght_q9 = tables.NLSF_CB1_WB_WGHT_Q9&[..], .cb1_icdf = tables.NLSF_CB1_ICDF_WB&[..], .pred_q8 = tables.NLSF_PRED_WB_Q8&[..], .ec_sel = tables.NLSF_CB2_SELECT_WB&[..], .ec_icdf = tables.NLSF_CB2_ICDF_WB&[..], .delta_min_q15 = tables.NLSF_DELTA_MIN_WB_Q15&[..] };
     }
-    return Codebook{ .order = 10, .step_q16 = 11796, .cb1_nlsf_q8 = tables.NLSF_CB1_NB_MB_Q8&[..],
-        .cb1_wght_q9 = tables.NLSF_CB1_WGHT_Q9&[..], .cb1_icdf = tables.NLSF_CB1_ICDF_NB_MB&[..],
-        .pred_q8 = tables.NLSF_PRED_NB_MB_Q8&[..], .ec_sel = tables.NLSF_CB2_SELECT_NB_MB&[..],
-        .ec_icdf = tables.NLSF_CB2_ICDF_NB_MB&[..], .delta_min_q15 = tables.NLSF_DELTA_MIN_NB_MB_Q15&[..] };
+    return Codebook{ .order = 10, .step_q16 = 11796, .cb1_nlsf_q8 = tables.NLSF_CB1_NB_MB_Q8&[..], .cb1_wght_q9 = tables.NLSF_CB1_WGHT_Q9&[..], .cb1_icdf = tables.NLSF_CB1_ICDF_NB_MB&[..], .pred_q8 = tables.NLSF_PRED_NB_MB_Q8&[..], .ec_sel = tables.NLSF_CB2_SELECT_NB_MB&[..], .ec_icdf = tables.NLSF_CB2_ICDF_NB_MB&[..], .delta_min_q15 = tables.NLSF_DELTA_MIN_NB_MB_Q15&[..] };
 };
 
 nlsf_unpack := proc(ec_ix: *mut [16]i32, pred_q8: *mut [16]i32, cb: *Codebook, cb1_index: i32) {
@@ -377,7 +411,9 @@ nlsf_unpack := proc(ec_ix: *mut [16]i32, pred_q8: *mut [16]i32, cb: *Codebook, c
 
 nlsf_stabilize := proc(nlsf: *mut [16]i16, delta_min: *[]i16, l: usize) {
     li := i32.from(l);
-    dm := proc(k: usize, d: *[]i16) -> i32 { return i32.from(d[k]*); };
+    dm := proc(k: usize, d: *[]i16) -> i32 {
+        return i32.from(d[k]*);
+    };
     for _ in 0..20 {
         min_diff := i32.from(nlsf[0]*) - dm(0, delta_min);
         at: usize = 0;
@@ -550,12 +586,10 @@ inverse_pred_gain_qa := proc(a: *mut [16]i32, order: usize) -> i32 {
         for n: in 0..(k + 1) >> 1 {
             tmp1 := a[n]*;
             tmp2 := a[k - n - 1]*;
-            t64 := rshift_round64(i64.from(sub_sat32(tmp1, i32.truncate(rshift_round64(i64.from(tmp2) * i64.from(rc_q31), 31))))
-                * i64.from(rc_mult2), mult2q);
+            t64 := rshift_round64(i64.from(sub_sat32(tmp1, i32.truncate(rshift_round64(i64.from(tmp2) * i64.from(rc_q31), 31)))) * i64.from(rc_mult2), mult2q);
             if t64 > i64.from(I32_MAX) or t64 < i64.from(I32_MIN) { return 0 }
             a[n]* = i32.truncate(t64);
-            t64 = rshift_round64(i64.from(sub_sat32(tmp2, i32.truncate(rshift_round64(i64.from(tmp1) * i64.from(rc_q31), 31))))
-                * i64.from(rc_mult2), mult2q);
+            t64 = rshift_round64(i64.from(sub_sat32(tmp2, i32.truncate(rshift_round64(i64.from(tmp1) * i64.from(rc_q31), 31)))) * i64.from(rc_mult2), mult2q);
             if t64 > i64.from(I32_MAX) or t64 < i64.from(I32_MIN) { return 0 }
             a[k - n - 1]* = i32.truncate(t64);
         }
@@ -975,8 +1009,7 @@ Channel.decode_core := proc(this: *mut Self, ctrl: *mut Control, xq: *mut []i16,
                 if k == 2 {
                     for i: in 0..2 * subfr_length { this*.out_buf[ltp_mem + i] = xq[i]* }
                 }
-                lpc_analysis_filter(s_ltp mut&[start_idx..], this*.out_buf&[start_idx + k * subfr_length..], a_q12&[..],
-                    ltp_mem - start_idx, order);
+                lpc_analysis_filter(s_ltp mut&[start_idx..], this*.out_buf&[start_idx + k * subfr_length..], a_q12&[..], ltp_mem - start_idx, order);
                 if k == 0 {
                     inv_gain_q31 = shl(smulwb(inv_gain_q31, ctrl*.ltp_scale_q14), 2);
                 }
@@ -1327,7 +1360,7 @@ Channel.run_cng := proc(this: *mut Self, ctrl: *Control, frame: *mut []i16, leng
 
 Channel.decode_frame := proc(this: *mut Self, ec: *mut Range, out: *mut []i16, pulses: *mut [320]i16, lost: bool, cond_coding: i32) -> usize {
     l := usize.from(this*.frame_length);
-    ctrl := Control{};
+    ctrl := Control{ };
     mv_len := usize.from(this*.ltp_mem_length) - l;
     if !lost {
         this.decode_indices(ec, usize.from(this*.frames_decoded), false, cond_coding);

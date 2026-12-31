@@ -1,0 +1,412 @@
+// What decoding takes of memory: never more than a file's limits allow,
+// whatever it claims, and running out of it is an error that leaves nothing
+// behind.
+//
+//     nox test tests/memory_test.nox           (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+sound := import("../sound.nox");
+Allocator := std.mem.Allocator;
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+// Passes everything on to the tests' allocator and counts the bytes in use.
+Meter := struct {
+    now: usize = 0,
+    peak: usize = 0,
+};
+
+Meter.allocator := proc(this: *mut Self) -> Allocator {
+    return .{ .ctx = usize.from(this), .vtable = meter_vtable& };
+};
+
+meter_alloc := proc(ctx: usize, len: usize, alignment: usize) -> ?[*mut]u8 {
+    m := (*mut Meter).from(ctx);
+    child := std.testing.allocator;
+    got := child.vtable*.alloc*(child.ctx, len, alignment)? orelse return null;
+    m*.now += len;
+    m*.peak = std.math.max(m*.peak, m*.now);
+    return got;
+};
+
+meter_resize := proc(ctx: usize, memory: *mut []u8, alignment: usize, new_len: usize) -> ?[*mut]u8 {
+    m := (*mut Meter).from(ctx);
+    child := std.testing.allocator;
+    before := memory.len;
+    got := child.vtable*.resize*(child.ctx, memory, alignment, new_len)? orelse return null;
+    m*.now = m*.now - before + new_len;
+    m*.peak = std.math.max(m*.peak, m*.now);
+    return got;
+};
+
+meter_free := proc(ctx: usize, memory: *mut []u8, alignment: usize) {
+    m := (*mut Meter).from(ctx);
+    child := std.testing.allocator;
+    m*.now -= memory.len;
+    child.vtable*.free*(child.ctx, memory, alignment);
+};
+
+meter_vtable := std.mem.AllocatorVTable{ .alloc = meter_alloc&, .resize = meter_resize&, .free = meter_free& };
+
+// ------------------------------------------------- running out of memory
+
+// `make` with room for one more allocation each time, until it has enough:
+// every time before, it says that there wasn't.
+runs_out := proc(name: *str, make: compl, bytes: *[]u8) -> Result(Error) {
+    n: usize = 0;
+    while true {
+        few := std.heap.FailingAllocator.new(std.testing.allocator, n);
+        a := few mut&.allocator();
+        switch make(a, bytes) {
+            .ok => made: do {
+                m := made;
+                m mut&.drop(a);
+                break;
+            }
+            .err => e: do {
+                if e != .out_of_memory {
+                    println(f"{name} with {n} allocations: {e.describe()}");
+                    return .{ .test = .failed };
+                }
+            }
+        }
+        n += 1;
+    }
+    return expect(n > 0);
+};
+
+test_pictures_run_out := proc() -> Result(Error) {
+    try runs_out("png"&, image.png.decode, file("images/alpha.png"));
+    try runs_out("png interlaced"&, image.png.decode, file("images/alpha_interlaced.png"));
+    try runs_out("jpeg"&, image.jpeg.decode, file("images/photo_420.jpg"));
+    try runs_out("jpeg progressive"&, image.jpeg.decode, file("images/photo_444_progressive.jpg"));
+    try runs_out("jpeg turned"&, image.jpeg.decode, file("images/rotated.jpg"));
+    try runs_out("gif"&, image.gif.decode, file("images/anim.gif"));
+    try runs_out("gif frames"&, image.gif.decode_frames, file("images/anim.gif"));
+    try runs_out("webp lossy"&, image.webp.decode, file("images/alpha_lossy.webp"));
+    try runs_out("webp lossless"&, image.webp.decode, file("images/small_lossless.webp"));
+    try runs_out("webp frames"&, image.webp.decode_frames, file("images/anim_lossy.webp"));
+    try runs_out("webp lossless frames"&, image.webp.decode_frames, file("images/anim_lossless.webp"));
+    try runs_out("qoi"&, image.qoi.decode, file("images/small.qoi"));
+    try runs_out("bmp"&, image.bmp.decode, file("images/small.bmp"));
+    try runs_out("tga"&, image.tga.decode, file("images/small.tga"));
+    try runs_out("ico"&, image.ico.decode, file("images/icon.ico"));
+    try runs_out("hdr"&, image.hdr.decode, file("images/flat.hdr"));
+    return .ok;
+};
+
+test_sounds_run_out := proc() -> Result(Error) {
+    try runs_out("wav"&, sound.wav.decode, file("sounds/stereo8.wav"));
+    try runs_out("flac"&, sound.flac.decode, file("sounds/stereo32_mid.flac"));
+    try runs_out("vorbis"&, sound.vorbis.decode, file("sounds/vorbis_mono_q0.ogg"));
+    try runs_out("opus"&, sound.opus.decode, file("sounds/opus_silk_nb.opus"));
+    try runs_out("mp3"&, sound.mp3.decode, file("sounds/mp3_stereo8k.mp3"));
+    return .ok;
+};
+
+// A file written: `drop` as the decoded things have it.
+Written := struct { bytes: *mut []u8 };
+
+Written.drop := proc(this: *mut Self, a: Allocator) {
+    a.free(this*.bytes);
+    this* = undefined;
+};
+
+test_writing_runs_out := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode(a, file("images/small.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    n: usize = 0;
+    clip := sound.decode(a, file("sounds/stereo8.wav")).ok orelse return .{ .test = .failed };
+    defer clip mut&.drop(a);
+    sky := image.hdr.decode_float(a, file("images/flat.hdr")).ok orelse return .{ .test = .failed };
+    defer sky mut&.drop(a);
+    for format: usize in 0..8 {
+        n = 0;
+        while true {
+            few := std.heap.FailingAllocator.new(a, n);
+            f := few mut&.allocator();
+            made: Result(image.ImageError, *mut []u8) = .out_of_memory;
+            switch format {
+                0 do { made = image.png.encode(f, pic&) }
+                1 do { made = image.jpeg.encode(f, pic&) }
+                2 do { made = image.qoi.encode(f, pic&) }
+                3 do { made = image.bmp.encode(f, pic&) }
+                4 do { made = image.tga.encode(f, pic&) }
+                5 do { made = image.ico.encode_cursor(f, pic&, 1, 2) }
+                6 do { made = image.hdr.encode_float(f, sky&) }
+                else {
+                    switch sound.wav.encode(f, clip&, .pcm16) {
+                        .ok => bytes: do { made = bytes }
+                        .err => e: do { try expect(e == .out_of_memory) }
+                    }
+                }
+            }
+            switch made {
+                .ok => bytes: do {
+                    f.free(bytes);
+                    break;
+                }
+                .err => e: do { try expect(e == .out_of_memory) }
+            }
+            n += 1;
+        }
+        try expect(n > 0);
+    }
+    return .ok;
+};
+
+// ------------------------------------------------- files that ask for much
+
+// What reading `bytes` gave, and the memory it took meanwhile.
+Outcome := struct { error: ?image.ImageError, peak: usize };
+
+outcome := proc(decode: compl, bytes: *[]u8, limits: image.Limits) -> Outcome {
+    meter := Meter{ };
+    a := meter mut&.allocator();
+    switch decode(a, bytes, limits) {
+        .ok => made: do {
+            m := made;
+            m mut&.drop(a);
+            return .{ .error = null, .peak = meter.peak };
+        }
+        .err => e: do { return .{ .error = e, .peak = meter.peak } }
+    }
+};
+
+// How the errors describe themselves.
+FINE := "no error";
+TOO_LARGE := "the picture is too large";
+TRUNCATED := "the picture's file ends too soon";
+
+// `bytes` give the error `want`, and take at most `most` bytes of memory.
+refused := proc(name: *str, decode: compl, bytes: *[]u8, limits: image.Limits, want: *str, most: usize) -> Result(Error) {
+    got := outcome(decode, bytes, limits);
+    said := FINE&;
+    if got.error? => e: { said = e.describe() }
+    if !said.eq(want) or got.peak > most {
+        println(f"{name}: {said}, {got.peak} bytes of memory");
+        return .{ .test = .failed };
+    }
+    return .ok;
+};
+
+// A picture of more pixels than allowed is refused before it takes memory.
+test_pictures_too_large := proc() -> Result(Error) {
+    few := image.Limits{ .max_pixels = 10 };
+    for bytes: in [
+        file("images/small.png"),
+        file("images/alpha_interlaced.png"),
+        file("images/photo_420.jpg"),
+        file("images/photo_444_progressive.jpg"),
+        file("images/anim.gif"),
+        file("images/alpha_lossy.webp"),
+        file("images/photo_lossless.webp"),
+        file("images/anim_lossless.webp"),
+        file("images/photo.qoi"),
+        file("images/small.bmp"),
+        file("images/small_rle.tga"),
+        file("images/icon.ico"),
+        file("images/bright.hdr"),
+    ], k: in 0.. {
+        name: [32]u8 = undefined;
+        try refused(f"picture {k}".write_to(name mut&).ok orelse ""&, image.decode, bytes, few, TOO_LARGE&, 4096);
+    }
+    return .ok;
+};
+
+test_sounds_too_long := proc() -> Result(Error) {
+    for bytes: in [
+        file("sounds/stereo8.wav"),
+        file("sounds/stereo32_mid.flac"),
+        file("sounds/vorbis_mono_q0.ogg"),
+        file("sounds/opus_silk_nb.opus"),
+        file("sounds/mp3_stereo8k.mp3"),
+    ] {
+        a := std.testing.allocator;
+        switch sound.decode(a, bytes, .{ .max_samples = 100 }) {
+            .ok => clip: do {
+                c := clip;
+                c mut&.drop(a);
+                return .{ .test = .failed };
+            }
+            .err => e: do { try expect(e == .too_large) }
+        }
+    }
+    return .ok;
+};
+
+put32 := proc(out: *mut std.List(u8), a: Allocator, v: u32) -> Result(std.mem.AllocError) {
+    for k: u32 in 0..4 { try out.append(a, u8.truncate(v >> (24 - 8 * k))) }
+    return .ok;
+};
+
+chunk := proc(out: *mut std.List(u8), a: Allocator, kind: *str, body: *[]u8) -> Result(std.mem.AllocError) {
+    try put32(out, a, u32.from(body.len));
+    crc: std.compress.Crc32 = .{ };
+    crc mut&.update(kind);
+    crc mut&.update(body);
+    try out.extend(a, kind);
+    try out.extend(a, body);
+    return put32(out, a, crc&.value());
+};
+
+// A PNG that says it is grey and of this size, whose data are `raw` bytes
+// of zeros.
+grey_png := proc(a: Allocator, width: u32, height: u32, raw: usize, interlaced: bool) -> Result(Error, *mut []u8) {
+    out: std.List(u8) = .{ };
+    try out mut&.extend(a, "\x89PNG\r\n\x1a\n"&);
+    head: std.List(u8) = .{ };
+    defer head mut&.drop(a);
+    try put32(head mut&, a, width);
+    try put32(head mut&, a, height);
+    for b: u8 in [8, 0, 0, 0, 1 if interlaced else 0] { try head mut&.append(a, b) }
+    try chunk(out mut&, a, "IHDR"&, head.elems);
+    zeros := try a.alloc(u8, raw);
+    defer a.free(zeros);
+    std.mem.set(zeros, 0);
+    data := image.deflate.zlib(a, zeros, .default)? orelse return .{ .err = .{ .alloc = .out_of_memory } };
+    defer a.free(data);
+    try chunk(out mut&, a, "IDAT"&, data);
+    try chunk(out mut&, a, "IEND"&, ""&);
+    return try out mut&.to_owned_slice(a);
+};
+
+// PNGs whose data and size don't go together.
+test_png_bombs := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for interlaced: in [false, true] {
+        // 16 MB of data for one pixel: they stay compressed
+        bomb := try grey_png(a, 1, 1, 16 << 20, interlaced);
+        defer a.free(bomb);
+        try expect(bomb.len < 20000);
+        try refused("a pixel of 16 MB"&, image.decode, bomb, .{ }, FINE&, 200_000);
+        // a gigabyte of pixels in a few bytes
+        hollow := try grey_png(a, 16384, 16384, 100, interlaced);
+        defer a.free(hollow);
+        try refused("a hollow picture"&, image.decode, hollow, .{ }, TRUNCATED&, 200_000);
+        huge := try grey_png(a, 0x7fffffff, 1000, 100, interlaced);
+        defer a.free(huge);
+        try refused("a huge picture"&, image.decode, huge, .{ .max_pixels = u64.max }, TRUNCATED&, 200_000);
+    }
+    return .ok;
+};
+
+// An animation's frames are each a few bytes in the file and a whole picture
+// decoded: they count together.
+test_gif_bomb := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out: std.List(u8) = .{ };
+    defer out mut&.drop(a);
+    try out mut&.extend(a, "GIF89a\x00\x02\x00\x02\x80\x00\x00\x00\x00\x00\xff\xff\xff"&);      // 512 x 512, two colours
+    for _ in 0..1000 { try out mut&.extend(a, "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00"&) }
+    try out mut&.append(a, 0x3b);
+    three := 3 * 512 * 512;
+    try refused("a thousand frames"&, image.gif.decode_frames, out.elems, .{ .max_pixels = three }, TOO_LARGE&, 17 << 20);
+    try refused("the first of them"&, image.gif.decode, out.elems, .{ .max_pixels = three }, FINE&, 9 << 20);
+    // a frame larger than the picture it is in
+    try out mut&.resize(a, 0);
+    try out mut&.extend(a, "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\xff\xff\xff\xff\x00\x02\x02\x44\x01\x00\x3b"&);
+    return refused("a frame of 4 gigabytes"&, image.gif.decode, out.elems, .{ }, TOO_LARGE&, 4096);
+};
+
+test_webp_bomb := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    bytes := try a.dupe(file("images/anim_lossless.webp"));
+    defer a.free(bytes);
+    // (the canvas made 1024 x 1024, whatever its frames are)
+    for k: in 0..2 {
+        for v: u8 in [0xff, 0x03, 0x00], i: in 0.. { bytes[24 + k * 3 + i]* = v }
+    }
+    try refused("a WebP's frames"&, image.webp.decode_frames, bytes, .{ .max_pixels = 1 << 20 }, TOO_LARGE&, 9 << 20);
+    return refused("a WebP's first frame"&, image.webp.decode, bytes, .{ .max_pixels = 1 << 20 }, FINE&, 9 << 20);
+};
+
+// Bits written from each byte's lowest one, as Vorbis has them.
+Bits := struct { out: std.List(u8) = .{ }, free: u32 = 0 };
+
+Bits.put := proc(this: *mut Self, a: Allocator, value: u64, count: u32) -> Result(std.mem.AllocError) {
+    for k: in 0..count {
+        if this*.free == 0 {
+            try this*.out mut&.append(a, 0);
+            this*.free = 8;
+        }
+        if (value >> u64.from(k)) & 1 == 1 { this*.out.elems[this*.out.elems.len - 1]* |= u8.truncate(u32.from(1) << (8 - this*.free)) }
+        this*.free -= 1;
+    }
+    return .ok;
+};
+
+// An Ogg page that holds one packet, shorter than 255 * 255 bytes.
+page := proc(out: *mut std.List(u8), a: Allocator, number: u8, packet: *[]u8) -> Result(std.mem.AllocError) {
+    start := out*.elems.len;
+    try out.extend(a, "OggS\x00"&);
+    try out.append(a, 2 if number == 0 else 0);
+    for _ in 0..8 { try out.append(a, 0) }
+    try out.extend(a, [1, 0, 0, 0, number, 0, 0, 0, 0, 0, 0, 0]&);
+    try out.append(a, u8.from(packet.len / 255 + 1));
+    for _ in 0..packet.len / 255 { try out.append(a, 255) }
+    try out.append(a, u8.truncate(packet.len % 255));
+    try out.extend(a, packet);
+    crc: u32 = 0;
+    for b: in out*.elems[start..] {
+        crc ^= u32.from(b*) << 24;
+        for _ in 0..8 { crc = crc << 1 ^ (0x04c1_1db7 if crc >> 31 != 0 else 0) }
+    }
+    crc.write(out*.elems[start + 22..start + 26], .little);
+    return .ok;
+};
+
+// A Vorbis file whose 256 codebooks each have 1024 entries of 65535 numbers,
+// in 30 bytes.
+test_vorbis_bomb := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    out: std.List(u8) = .{ };
+    defer out mut&.drop(a);
+    first := Bits{ };
+    defer first.out mut&.drop(a);
+    try first.out mut&.extend(a, "\x01vorbis"&);
+    try first mut&.put(a, 0, 32);
+    try first mut&.put(a, 1, 8);
+    try first mut&.put(a, 48000, 32);
+    for _ in 0..3 { try first mut&.put(a, 0, 32) }
+    try first mut&.put(a, 0xb8, 8);         // blocks of 256 and 2048
+    try first mut&.put(a, 1, 1);
+    try page(out mut&, a, 0, first.out.elems);
+    try page(out mut&, a, 1, "\x03vorbis\x00\x00\x00\x00\x00\x00\x00\x00\x01"&);
+    setup := Bits{ };
+    defer setup.out mut&.drop(a);
+    try setup.out mut&.extend(a, "\x05vorbis"&);
+    try setup mut&.put(a, 255, 8);
+    for _ in 0..256 {
+        try setup mut&.put(a, 0x56_4342, 24);
+        try setup mut&.put(a, 65535, 16);
+        try setup mut&.put(a, 1024, 24);
+        try setup mut&.put(a, 1, 1);        // the lengths in order:
+        try setup mut&.put(a, 9, 5);        // 10 bits,
+        try setup mut&.put(a, 1024, 11);    // for all of them
+        try setup mut&.put(a, 1, 4);        // the numbers from a grid of one
+        try setup mut&.put(a, 0, 64);
+        try setup mut&.put(a, 0, 4);
+        try setup mut&.put(a, 0, 1);
+        try setup mut&.put(a, 0, 1);
+    }
+    try page(out mut&, a, 2, setup.out.elems);
+    meter := Meter{ };
+    switch sound.decode(meter mut&.allocator(), out.elems) {
+        .ok do { return .{ .test = .failed } }
+        .err => e: do {
+            if !e.describe().starts_with("Vorbis codebooks larger"&) or meter.peak > 1 << 20 {
+                println(f"{e.describe()}, {meter.peak} bytes of memory");
+                return .{ .test = .failed };
+            }
+        }
+    }
+    return .ok;
+};

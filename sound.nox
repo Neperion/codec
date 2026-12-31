@@ -21,6 +21,7 @@ export {
     Sound,
     SoundError,
     Format,
+    Limits,
     decode,
     open,
     Reader,
@@ -35,6 +36,7 @@ export {
 Sound := types.Sound;
 SoundError := types.SoundError;
 Format := types.Format;
+Limits := types.Limits;
 wav := wav_codec;
 flac := flac_codec;
 vorbis := vorbis_codec;
@@ -63,14 +65,14 @@ format_of := proc(bytes: *[]u8) -> ?Format {
 
 // Reads a sound in any format this library knows; `drop` it with the same
 // allocator.
-decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     format := format_of(bytes)? orelse return .unknown_format;
     switch format {
-        .wav do { return wav.decode(a, bytes) }
-        .flac do { return flac.decode(a, bytes) }
-        .ogg do { return vorbis.decode(a, bytes) }
-        .opus do { return opus.decode(a, bytes) }
-        .mpeg do { return mp3.decode(a, bytes) }
+        .wav do { return wav.decode(a, bytes, limits) }
+        .flac do { return flac.decode(a, bytes, limits) }
+        .ogg do { return vorbis.decode(a, bytes, limits) }
+        .opus do { return opus.decode(a, bytes, limits) }
+        .mpeg do { return mp3.decode(a, bytes, limits) }
     }
 };
 
@@ -173,11 +175,26 @@ Reader.block := proc(this: *mut Self) -> Result(SoundError, *[]f32) {
         some: *[]f32 = std.mem.empty(f32);
         at: u64 = 0;
         switch this*.of {
-            .wav mut& => r: do { some = try r.next(); at = r*.at; }
-            .flac mut& => r: do { some = try r.next(); at = r*.at; }
-            .mpeg mut& => r: do { some = try r.next(); at = r*.at; }
-            .ogg mut& => r: do { some = try r.next(); at = r*.at; }
-            .opus mut& => r: do { some = try r.next(); at = r*.at; }
+            .wav mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .flac mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .mpeg mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .ogg mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
+            .opus mut& => r: do {
+                some = try r.next();
+                at = r*.at;
+            }
         }
         n := u64.from(some.len) / u64.from(this*.channels);
         if n == 0 or at >= this*.skip { return some }

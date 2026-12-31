@@ -17,6 +17,7 @@ export {
 
 Image := types.Image;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 // Linear light, red, green and blue a pixel (3 floats each), rows from the top.
@@ -110,12 +111,14 @@ header := proc(bytes: *[]u8) -> Result(ImageError, Header) {
     height := number(parts[1])? orelse return .{ .corrupt = "an HDR size that isn't a number"& };
     width := number(parts[3])? orelse return .{ .corrupt = "an HDR size that isn't a number"& };
     if width == 0 or height == 0 { return .{ .corrupt = "an HDR picture with no pixels"& } }
-    if u64.from(width) * u64.from(height) > 1 << 28 { return .too_large }
     return Header{ .width = width, .height = height, .flip_y = parts[0].eq("+Y"&), .flip_x = parts[2].eq("-X"&), .at = at };
 };
 
-read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
+read_rgbe := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageError, Rgbe) {
     (width:, height:, flip_y:, flip_x:, at:) = try header(bytes);
+    if !limits.allow(u64.from(width) * u64.from(height)) { return .too_large }
+    // (a row is at least 4 bytes)
+    if u64.from(height) * 4 > u64.from(bytes.len) { return .truncated }
     w := usize.from(width);
     h := usize.from(height);
     out := a.alloc(u8, w * h * 4).ok orelse return .out_of_memory;
@@ -158,7 +161,7 @@ read_rgbe := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Rgbe) {
                 if bytes[at]* == 1 and bytes[at + 1]* == 1 and bytes[at + 2]* == 1 and x > 0 {
                     count := usize.from(bytes[at + 3]*) << usize.from(shift);
                     at += 4;
-                    if x + count > w { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
+                    if count > w - x or shift > 16 { return fail(a, out, .{ .corrupt = "an HDR run past its row"& }) }
                     for k: in x..x + count {
                         for c: in 0..4 { row[k * 4 + c]* = row[(x - 1) * 4 + c]* }
                     }
@@ -198,8 +201,8 @@ power_of_two := proc(e: i32) -> f32 {
 };
 
 // Reads an HDR picture as it is: linear light, not cut off at white.
-decode_float := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, FloatImage) {
-    rgbe := try read_rgbe(a, bytes);
+decode_float := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, FloatImage) {
+    rgbe := try read_rgbe(a, bytes, limits);
     defer a.free(rgbe.bytes);
     pixels := a.alloc(f32, rgbe.bytes.len / 4 * 3).ok orelse return .out_of_memory;
     for i: in 0..rgbe.bytes.len / 4 {
@@ -212,10 +215,10 @@ decode_float := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, FloatImag
 };
 
 // As 8-bit sRGB, opaque; colours brighter than white clipped.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
-    float := try decode_float(a, bytes);
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
+    float := try decode_float(a, bytes, limits);
     defer float mut&.drop(a);
-    image := Image.new(a, float.width, float.height).ok orelse return .out_of_memory;
+    image := Image.new(a, float.width, float.height, limits).ok orelse return .out_of_memory;
     // linear to sRGB through a table of 4096 steps
     table: [4097]u8 = undefined;
     for v: in table mut&, i: in 0.. {
@@ -240,6 +243,7 @@ encode_float := proc(a: Allocator, image: *FloatImage) -> Result(ImageError, *mu
         return .{ .unsupported = "HDR pictures this library writes are 1 to 32767 pixels wide"& };
     }
     out := std.List(u8){ };
+    @failed defer out mut&.drop(a);
     ok := true;
     header := f"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n".allocate(a).ok orelse return .out_of_memory;
     defer a.free(header);
@@ -298,9 +302,6 @@ encode_float := proc(a: Allocator, image: *FloatImage) -> Result(ImageError, *mu
             }
         }
     }
-    if !ok {
-        out mut&.drop(a);
-        return .out_of_memory;
-    }
+    if !ok { return .out_of_memory }
     return out mut&.to_owned_slice(a).ok orelse .out_of_memory;
 };

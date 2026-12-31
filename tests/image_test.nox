@@ -260,7 +260,7 @@ cut_checks := proc(a: std.mem.Allocator) -> bool {
 // components, and off by `near` levels at most on average. Written as
 // out_`name`.jpg too, with the pixels read (for make_images.py --check).
 jpeg_round := proc(a: std.mem.Allocator, name: *str, pic: *image.Image, options: image.jpeg.Options, parts: u8, near: f64) -> bool {
-    file := image.jpeg.encode_with(a, pic, options).ok orelse return false;
+    file := image.jpeg.encode(a, pic, options).ok orelse return false;
     defer a.free(file);
     back := image.decode(a, file).ok orelse return false;
     b := back;
@@ -296,12 +296,15 @@ jpeg_writing := proc(a: std.mem.Allocator) -> bool {
     ok := jpeg_round(a, "half"&, pic&, .{ }, 3, 4.0);
     ok = jpeg_round(a, "full"&, pic&, .{ .quality = 95, .chroma = .full }, 3, 1.0) and ok;
     // finer is bigger
-    coarse := image.jpeg.encode_with(a, pic&, .{ .quality = 40 }).ok orelse return false;
+    coarse := image.jpeg.encode(a, pic&, .{ .quality = 40 }).ok orelse return false;
     defer a.free(coarse);
     fine := image.jpeg.encode(a, pic&).ok orelse return false;
     defer a.free(fine);
     ok = ok and coarse.len < fine.len;
-    for p: in pic.pixels { p*.g = p*.r; p*.b = p*.r }
+    for p: in pic.pixels {
+        p*.g = p*.r;
+        p*.b = p*.r;
+    }
     ok = jpeg_round(a, "grey"&, pic&, .{ }, 1, 1.0) and ok;
     // every size around a unit of blocks, noise at the finest (its codes
     // are the longest) and the coarsest
@@ -315,7 +318,7 @@ jpeg_writing := proc(a: std.mem.Allocator) -> bool {
                 p* = .{ .r = 255 if seed >> 29 & 1 == 1 else 0, .g = 255 if seed >> 30 & 1 == 1 else 0, .b = 255 if seed >> 31 == 1 else 0, .a = 255 };
             }
             for quality: u32 in [1, 100] {
-                file := image.jpeg.encode_with(a, small&, .{ .quality = quality, .chroma = .full if (w + h) % 2 == 0 else .half }).ok orelse return false;
+                file := image.jpeg.encode(a, small&, .{ .quality = quality, .chroma = .full if (w + h) % 2 == 0 else .half }).ok orelse return false;
                 defer a.free(file);
                 back := image.jpeg.decode_whole(a, file).ok orelse return false;
                 b := back;
@@ -388,9 +391,7 @@ work_through := proc(w: *Work, first: usize, wrong: *mut usize) {
 };
 
 thread_checks := proc(a: std.mem.Allocator) -> bool {
-    names := ["photo.png"&, "pal.png"&, "photo_420.jpg"&, "photo_444_progressive.jpg"&, "still.gif"&, "anim.gif"&, "photo.qoi"&, "photo.bmp"&,
-        "photo_rle.tga"&, "small.tga"&, "gray.tga"&, "icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "bright.hdr"&, "flat.hdr"&,
-        "photo_lossless.webp"&, "big_lossless.webp"&, "alpha_lossless.webp"&, "photo_lossy.webp"&, "big_lossy.webp"&, "alpha_lossy.webp"&, "anim_lossy.webp"&];
+    names := ["photo.png"&, "pal.png"&, "photo_420.jpg"&, "photo_444_progressive.jpg"&, "still.gif"&, "anim.gif"&, "photo.qoi"&, "photo.bmp"&, "photo_rle.tga"&, "small.tga"&, "gray.tga"&, "icon.ico"&, "icon_bmp.ico"&, "classic.ico"&, "bright.hdr"&, "flat.hdr"&, "photo_lossless.webp"&, "big_lossless.webp"&, "alpha_lossless.webp"&, "photo_lossy.webp"&, "big_lossy.webp"&, "alpha_lossy.webp"&, "anim_lossy.webp"&];
     files: [23]*[]u8 = undefined;
     for name: in names, i: in 0.. {
         path: [128]u8 = undefined;
@@ -591,6 +592,33 @@ rows_check := proc(a: std.mem.Allocator, name: *str) -> bool {
     return same;
 };
 
+// A PNG read a few rows at a time: the same pixels as in one go.
+png_rows_check := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    whole := image.png.decode(a, bytes).ok orelse return false;
+    defer whole mut&.drop(a);
+    d := image.png.open(a, bytes).ok orelse return false;
+    defer d mut&.drop();
+    if d.width != whole.width or d.height != whole.height { return false }
+    width := usize.from(d.width);
+    some := a.alloc(image.Rgba, width * 7).ok orelse return false;
+    defer a.free(some);
+    y: usize = 0;
+    same := true;
+    size: usize = 1;
+    while true {
+        n := d mut&.rows(some[0..size * width]).ok orelse return false;
+        if n == 0 { break }
+        same = same and std.mem.bytes_of(some[0..n * width]).eq(std.mem.bytes_of(whole.pixels[y * width..(y + n) * width]));
+        y += n;
+        size = size % 7 + 1;
+    }
+    same = same and y == usize.from(d.height);
+    println(f"{name} by rows: {"ok"& if same else "DIFFERS"&}");
+    return same;
+};
+
 // A JPEG read at a half, a quarter and an eighth of its size, a few rows at
 // a time, against libjpeg's.
 smaller_check := proc(a: std.mem.Allocator, name: *str) -> bool {
@@ -623,7 +651,42 @@ smaller_check := proc(a: std.mem.Allocator, name: *str) -> bool {
     return true;
 };
 
+// A thumbnail: its size, and that it looks like the whole picture resized
+// (a JPEG's is made from one of its smaller sizes, whose last pixels also
+// stand for what the file has past the picture's edge).
+thumbnail_check := proc(a: std.mem.Allocator, name: *str) -> bool {
+    bytes := std.fs.read_file(std.Stream.blocking(), a, name).ok orelse return missing(name);
+    defer a.free(bytes);
+    whole := image.decode(a, bytes).ok orelse return false;
+    defer whole mut&.drop(a);
+    for side: u32 in [1, 7, 20, 1000] {
+        small := image.thumbnail(a, bytes, side).ok orelse return false;
+        defer small mut&.drop(a);
+        longest := std.math.max(small.width, small.height);
+        if longest != std.math.min(side, std.math.max(whole.width, whole.height)) { return false }
+        like := image.resize(a, whole&, small.width, small.height).ok orelse return false;
+        defer like mut&.drop(a);
+        off: u64 = 0;
+        for p: in std.mem.bytes_of(small.pixels), q: in std.mem.bytes_of(like.pixels) { off += u64.from(std.math.abs(i32.from(p*) - i32.from(q*))) }
+        mean := f64.from(off) / f64.from(small.pixels.len * 4);
+        if mean > 6.0 {
+            println(f"{name} at {side}: {mean#.1f} levels off on average TOO FAR");
+            return false;
+        }
+    }
+    println(f"{name} as a thumbnail: ok");
+    return true;
+};
+
 main := proc() -> i32 {
+    for name: in ["photo_420.jpg"&, "photo_444_progressive.jpg"&, "rotated.jpg"&, "photo.png"&, "anim.gif"&, "photo_lossy.webp"&] {
+        file_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}".write_to(file_buf mut&).ok orelse return 1;
+        if !thumbnail_check(std.heap.allocator, file) {
+            println(f"{file} as a thumbnail: WRONG");
+            return 1;
+        }
+    }
     a := std.heap.allocator;
     names := ["photo"&, "alpha"&, "small"&];
     kinds := ["qoi"&, "bmp"&, "png"&];
@@ -645,14 +708,18 @@ main := proc() -> i32 {
         expect := f"tests/images/{name}.png.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check(a, file, expect) { failed += 1 }
     }
-    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&,
-        "cut"&, "cut_end"&, "cut_restarts"&, "cut_progressive"&];
+    jpegs := ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "rotated"&, "restarts"&, "restarts_progressive"&, "photo_mjpeg"&, "cut"&, "cut_end"&, "cut_restarts"&, "cut_progressive"&];
     for name: in jpegs {
         file_buf: [128]u8 = undefined;
         expect_buf: [128]u8 = undefined;
         file := f"tests/images/{name}.jpg".write_to(file_buf mut&).ok orelse return 1;
         expect := f"tests/images/{name}.jpg.rgba".write_to(expect_buf mut&).ok orelse return 1;
         if !check_near(a, file, expect) { failed += 1 }
+    }
+    for name: in ["photo"&, "photo16"&, "alpha_interlaced"&, "pal"&, "bw"&, "la"&] {
+        file_buf: [128]u8 = undefined;
+        file := f"tests/images/{name}.png".write_to(file_buf mut&).ok orelse return 1;
+        if !png_rows_check(a, file) { failed += 1 }
     }
     for name: in ["photo_420"&, "photo_422"&, "photo_444_progressive"&, "photo_420_progressive"&, "gray"&, "cmyk"&, "restarts"&, "cut"&, "cut_progressive"&] {
         file_buf: [128]u8 = undefined;
@@ -722,7 +789,10 @@ main := proc() -> i32 {
             println(f"qoi round trip: {file.len} bytes, {"ok"& if same else "DIFFERS"&}");
             if !same { failed += 1 }
         }
-        .err => why: do { println(f"qoi round trip: {why.describe()}"); failed += 1 }
+        .err => why: do {
+            println(f"qoi round trip: {why.describe()}");
+            failed += 1;
+        }
     }
     // for tests/make_images.py --check: Pillow reads what we write
     bmp_file := image.bmp.encode(a, pic&).ok orelse return 1;
@@ -760,7 +830,10 @@ main := proc() -> i32 {
     if !png_round(a, "rgb"&, big&, 2) { failed += 1 }
     for p: in big.pixels, i: in 0.. { p*.a = u8.truncate(i % 320) }
     if !png_round(a, "rgba"&, big&, 6) { failed += 1 }
-    for p: in big.pixels { p*.g = p*.r; p*.b = p*.r }
+    for p: in big.pixels {
+        p*.g = p*.r;
+        p*.b = p*.r;
+    }
     if !png_round(a, "grey+alpha"&, big&, 4) { failed += 1 }
     for p: in big.pixels { p*.a = 255 }
     if !png_round(a, "grey"&, big&, 0) { failed += 1 }

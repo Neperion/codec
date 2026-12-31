@@ -73,9 +73,6 @@ sized := proc(format: Format, width: u32, height: u32) -> Result(ImageError, Inf
     if width == 0 or height == 0 {
         return .{ .corrupt = "a picture with no pixels"& };
     }
-    if u64.from(width) * u64.from(height) > types.MAX_PIXELS {
-        return .too_large;
-    }
     return Info{ .format = format, .width = width, .height = height };
 };
 

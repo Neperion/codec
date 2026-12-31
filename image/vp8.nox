@@ -16,6 +16,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 // ---------------------------------------------------------------- the boolean decoder
@@ -166,7 +167,7 @@ clip8 := proc(v: i32) -> u8 {
     return u8.truncate(u32.bitcast(0 if v < 0 else 255 if v > 255 else v));
 };
 
-decode := proc(a: Allocator, chunk: *[]u8) -> Result(ImageError, Image) {
+decode := proc(a: Allocator, chunk: *[]u8, limits: Limits) -> Result(ImageError, Image) {
     if chunk.len < 10 { return .truncated }
     tag := u32.from(chunk[0]*) | u32.from(chunk[1]*) << 8 | u32.from(chunk[2]*) << 16;
     if tag & 1 != 0 { return .{ .corrupt = "a WebP whose VP8 frame isn't a key frame"& } }
@@ -180,6 +181,7 @@ decode := proc(a: Allocator, chunk: *[]u8) -> Result(ImageError, Image) {
     d.width = (u32.from(chunk[6]*) | u32.from(chunk[7]*) << 8) & 0x3fff;
     d.height = (u32.from(chunk[8]*) | u32.from(chunk[9]*) << 8) & 0x3fff;
     if d.width == 0 or d.height == 0 { return .{ .corrupt = "a VP8 frame with no pixels"& } }
+    if !limits.allow(u64.from(d.width) * u64.from(d.height)) { return .too_large }
     rest := chunk[10..];
     if first_size > rest.len { return .truncated }
     d.mb_w = (usize.from(d.width) + 15) / 16;
@@ -243,7 +245,7 @@ decode := proc(a: Allocator, chunk: *[]u8) -> Result(ImageError, Image) {
         if br.over or tokens_br*.over { return .{ .corrupt = "a VP8 frame that ends too soon"& } }
     }
     d mut&.loop_filter();
-    return d&.to_rgba(a);
+    return d&.to_rgba(a, limits);
 };
 
 Decoder.segment_header := proc(this: *mut Self, br: *mut Bool) {
@@ -1105,8 +1107,8 @@ Decoder.upsample_pair := proc(this: *Self, image: *mut Image, top_row: usize, bo
     }
 };
 
-Decoder.to_rgba := proc(this: *Self, a: Allocator) -> Result(ImageError, Image) {
-    image := try Image.new(a, this*.width, this*.height);
+Decoder.to_rgba := proc(this: *Self, a: Allocator, limits: Limits) -> Result(ImageError, Image) {
+    image := try Image.new(a, this*.width, this*.height, limits);
     h := usize.from(this*.height);
     this.upsample_pair(image mut&, 0, null, 0, 0);
     y: usize = 0;

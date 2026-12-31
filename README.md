@@ -56,17 +56,19 @@ anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, 
 defer anim mut&.drop(a);                    // image.webp.decode_frames the same
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
 sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
-small := try image.png.encode_with(a, pic&, .{ .level = .best });  // .fast, .default, .best
-photo := try image.jpeg.encode_with(a, pic&, .{ .quality = 75, .chroma = .full });  // jpeg.encode: 90 and .half
-thumb := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
+small := try image.png.encode(a, pic&, .{ .level = .best });      // .fast, .default, .best
+photo := try image.jpeg.encode(a, pic&, .{ .quality = 75, .chroma = .full });   // else 90 and .half
+thumb := try image.thumbnail(a, bytes, 256);      // at most 256 pixels wide and high, in its own shape
+fixed := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
 about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
 
-A JPEG can also be read a few rows at a time, and made smaller while it is
-read, for a thumbnail or a picture that never has to be whole in memory:
+A PNG or a JPEG can also be read a few rows at a time, so that a large picture
+never has to be whole in memory. A JPEG can be made smaller while it is read:
 
 ```nox
-d := try image.jpeg.open(a, bytes, .quarter);       // or .whole, .half, .eighth
+d := try image.png.open(a, bytes);                  // d.width, d.height
+d := try image.jpeg.open(a, bytes, .quarter);       // or .whole, .half, .eighth: d&.out_width(), d&.out_height()
 defer d mut&.drop();
 rows := try a.alloc(image.Rgba, usize.from(d&.out_width()) * 16);
 defer a.free(rows);
@@ -77,12 +79,17 @@ while true {
 }
 ```
 
-All the memory is taken by `open`. The rows come as the file has them:
-`d.orientation` is how its EXIF says to turn them (`image.decode` does).
+All the memory is taken by `open`: a few rows, but for an interlaced PNG or a
+progressive JPEG, whose rows aren't one after the other in the file. A JPEG's
+rows come as the file has them: `d.orientation` is how its EXIF says to turn
+them (`image.decode` and `image.thumbnail` do).
 
 Pictures can be read and written on any number of threads at once, each
 call with an allocator its thread may use.
 
+- `image.thumbnail` reads a JPEG at the smallest of its sizes that is large
+  enough, so a 12-megapixel photo takes 29 ms (-O fast) where `decode` and
+  `resize` take 122. A picture that is small enough already stays as it is.
 - `image.resize` makes a picture of the size given, stretched if the
   shapes differ. Both sizes cover the same area: smaller, a pixel is the
   average of the area it covers, with parts of pixels at its edges;
@@ -97,6 +104,8 @@ call with an allocator its thread may use.
   always enough; `.truncated` asks for more. To plan memory: the picture
   `decode` gives takes 4 bytes a pixel, and a JPEG next to nothing more
   while it is read, unless it is progressive (up to 8 bytes a pixel more).
+- PNG is read by rows inside too: a 12-megapixel photo in about 0.16 s (-O
+  fast; libpng takes 0.27), in the memory of the picture and 0.2 MB more.
 - PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
   and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
   the fixed codes or with its own, whichever is smallest), in the smallest
@@ -209,13 +218,27 @@ A file that isn't what it says gives an error (`.truncated`, `.corrupt`,
 `.unsupported`, ...: `e.describe()` says it in words) or what could be read
 of it. It never ends the program or reads past its bytes: every decoder is
 fuzzed (`tests/decoders_fuzz.nox`), and given huge sizes where a `usize`
-has 32 bits, as in a page (`tests/sizes_test.nox`). A small file can still ask for a large
-picture, up to 268 million pixels; `image.info` gives the size first.
+has 32 bits, as in a page (`tests/sizes_test.nox`).
+
+A small file can still ask for a large picture. `Limits` say how large, and
+anything past them is `.too_large`, before memory is taken for it:
+
+```nox
+pic := try image.decode(a, upload, .{ .max_pixels = 4_000_000 });
+clip := try sound.decode(a, upload, .{ .max_samples = 10 * 60 * 48_000 * 2 });
+```
+
+Without them it is 2^28 pixels or samples, a gigabyte. The frames of an
+animation count together, and so do a sound's channels. `image.info` gives a
+picture's size first, whatever it is. `tests/memory_test.nox` measures that the
+decoders keep to it, and that running out of memory is an error like the
+others.
 
 ## Layout
 
 - `codec.nox`: both parts under one name.
-- [`design.md`](design.md): why it is made this way, and what shows that it works.
+- [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
+- `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
 - `image.nox`, `image/`: codec.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
@@ -241,6 +264,8 @@ picture, up to 268 million pixels; `image.info` gives the size first.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
   codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
+  for much, and every decoder and encoder with an allocator that runs out.
 - `tests/sizes_test.nox`: files whose sizes are made huge numbers in turn,
   natively and as `wasm32-wasi` (with wasmtime).
 
@@ -250,6 +275,7 @@ From the repository's root:
 nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
+nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox
 ```
 
@@ -257,4 +283,4 @@ nox run -O safe tests/sizes_test.nox
 
 MIT, as Nox. Ported parts keep their own: VP8's tables from libwebp (BSD,
 `image/LICENSE-libwebp`), MP3 from minimp3 (CC0, `sound/LICENSE-minimp3`),
-Opus from libopus (BSD, `sound/LICENSE-libopus`).
+Opus from libopus (BSD, `sound/LICENSE-libopus`): see [THIRD_PARTY.md](THIRD_PARTY.md).

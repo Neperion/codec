@@ -10,14 +10,43 @@ using std.prelude;
 codec := import("../codec.nox");
 
 FILES := [
-    "images/small.png"&, "images/pal.png"&, "images/photo_420.jpg"&, "images/still.gif"&, "images/small.qoi"&,
-    "images/small.bmp"&, "images/classic.ico"&, "images/icon.ico"&, "images/pointer.cur"&, "images/small.tga"&,
-    "images/five.tga"&, "images/flat.hdr"&, "images/photo_lossy.webp"&, "images/alpha_lossy.webp"&,
-    "images/small_lossless.webp"&, "images/anim_lossless.webp"&,
-    "sounds/stereo8.wav"&, "sounds/stereo32_mid.flac"&, "sounds/vorbis_mono_q0.ogg"&, "sounds/opus_silk_nb.opus"&,
+    "images/small.png"&,
+    "images/pal.png"&,
+    "images/photo_420.jpg"&,
+    "images/still.gif"&,
+    "images/small.qoi"&,
+    "images/small.bmp"&,
+    "images/classic.ico"&,
+    "images/icon.ico"&,
+    "images/pointer.cur"&,
+    "images/small.tga"&,
+    "images/five.tga"&,
+    "images/flat.hdr"&,
+    "images/photo_lossy.webp"&,
+    "images/alpha_lossy.webp"&,
+    "images/small_lossless.webp"&,
+    "images/anim_lossless.webp"&,
+    "sounds/stereo8.wav"&,
+    "sounds/stereo32_mid.flac"&,
+    "sounds/vorbis_mono_q0.ogg"&,
+    "sounds/opus_silk_nb.opus"&,
     "sounds/mp3_stereo8k.mp3"&,
 ];
 SIZES: [6]u32 = [0xffffffff, 0x7fffffff, 0xfffffff0, 0x80000000, 0x40000001, 0x15555556];
+
+// Makes the checksums of a PNG's chunks right again, so that its sizes are
+// read, not refused.
+right := proc(png: *mut []u8) {
+    at: usize = 8;
+    while png.starts_with("\x89PNG"&) and at + 12 <= png.len {
+        len := usize.from(u32.read(png[at..at + 4], .big));
+        if len > png.len - at - 12 { break }
+        crc: std.compress.Crc32 = .{ };
+        crc mut&.update(png[at + 4..at + 8 + len]);
+        crc&.value().write(png[at + 8 + len..at + 12 + len], .big);
+        at += 12 + len;
+    }
+};
 
 main := proc() -> Result(Error) {
     s := std.Stream.blocking();
@@ -34,9 +63,16 @@ main := proc() -> Result(Error) {
                     for k: u32 in 0..4 {
                         damaged[at + usize.from(k)]* = u8.truncate(size* >> 8 * (3 - k if big_end_first* else k));
                     }
+                    right(damaged);
                     _ = codec.image.info(damaged);
-                    if codec.image.decode(a, damaged).ok => read: { r := read; r mut&.drop(a); }
-                    if codec.sound.decode(a, damaged).ok => read: { r := read; r mut&.drop(a); }
+                    if codec.image.decode(a, damaged).ok => read: {
+                        r := read;
+                        r mut&.drop(a);
+                    }
+                    if codec.sound.decode(a, damaged).ok => read: {
+                        r := read;
+                        r mut&.drop(a);
+                    }
                     tried += 1;
                 }
             }

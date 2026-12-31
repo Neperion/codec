@@ -21,6 +21,7 @@ export {
 
 Sound := types.Sound;
 SoundError := types.SoundError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 HDR_SIZE: usize = 4;
@@ -55,19 +56,12 @@ is_frame_576 := proc(h: *[]u8) -> bool { return h[1]* & 14 == 2 };
 is_layer1 := proc(h: *[]u8) -> bool { return h[1]* & 6 == 6 };
 
 header_valid := proc(h: *[]u8) -> bool {
-    return h[0]* == 0xff and
-        (h[1]* & 0xf0 == 0xf0 or h[1]* & 0xfe == 0xe2) and
-        layer_bits(h) != 0 and
-        bitrate_bits(h) != 15 and
-        rate_bits(h) != 3;
+    return h[0]* == 0xff and (h[1]* & 0xf0 == 0xf0 or h[1]* & 0xfe == 0xe2) and layer_bits(h) != 0 and bitrate_bits(h) != 15 and rate_bits(h) != 3;
 };
 
 // Whether `h2` is a header of the same stream as `h1`.
 header_compare := proc(h1: *[]u8, h2: *[]u8) -> bool {
-    return header_valid(h2) and
-        (h1[1]* ^ h2[1]*) & 0xfe == 0 and
-        (h1[2]* ^ h2[2]*) & 0x0c == 0 and
-        is_free_format(h1) == is_free_format(h2);
+    return header_valid(h2) and (h1[1]* ^ h2[1]*) & 0xfe == 0 and (h1[2]* ^ h2[2]*) & 0x0c == 0 and is_free_format(h1) == is_free_format(h2);
 };
 
 bitrate_kbps := proc(h: *[]u8) -> u32 {
@@ -676,8 +670,14 @@ huffman := proc(dst: *mut []f32, bs: *mut Bits, gr: *GrInfo, scf: *[40]f32, limi
             one = scf[scf_at]*;
             scf_at += 1;
         }
-        if leaf & 128 != 0 { dst[d]* = -one if c&.negative() else one; c mut&.flush(1) }
-        if leaf & 64 != 0 { dst[d + 1]* = -one if c&.negative() else one; c mut&.flush(1) }
+        if leaf & 128 != 0 {
+            dst[d]* = -one if c&.negative() else one;
+            c mut&.flush(1);
+        }
+        if leaf & 64 != 0 {
+            dst[d + 1]* = -one if c&.negative() else one;
+            c mut&.flush(1);
+        }
         np -= 1;
         if np == 0 {
             np = i32.from(sfb[sfb_at]*) / 2;
@@ -686,8 +686,14 @@ huffman := proc(dst: *mut []f32, bs: *mut Bits, gr: *GrInfo, scf: *[40]f32, limi
             one = scf[scf_at]*;
             scf_at += 1;
         }
-        if leaf & 32 != 0 { dst[d + 2]* = -one if c&.negative() else one; c mut&.flush(1) }
-        if leaf & 16 != 0 { dst[d + 3]* = -one if c&.negative() else one; c mut&.flush(1) }
+        if leaf & 32 != 0 {
+            dst[d + 2]* = -one if c&.negative() else one;
+            c mut&.flush(1);
+        }
+        if leaf & 16 != 0 {
+            dst[d + 3]* = -one if c&.negative() else one;
+            c mut&.flush(1);
+        }
         c mut&.check();
         d += 4;
     }
@@ -1059,12 +1065,18 @@ dct_ii := proc(g: *mut []f32, n: usize) {
             x5 := t[x + 5];
             x6 := t[x + 6];
             x7 := t[x + 7];
-            xt := x0 - x7; x0 += x7;
-            x7 = x1 - x6; x1 += x6;
-            x6 = x2 - x5; x2 += x5;
-            x5 = x3 - x4; x3 += x4;
-            x4 = x0 - x3; x0 += x3;
-            x3 = x1 - x2; x1 += x2;
+            xt := x0 - x7;
+            x0 += x7;
+            x7 = x1 - x6;
+            x1 += x6;
+            x6 = x2 - x5;
+            x2 += x5;
+            x5 = x3 - x4;
+            x3 += x4;
+            x4 = x0 - x3;
+            x0 += x3;
+            x3 = x1 - x2;
+            x1 += x2;
             t[x] = x0 + x1;
             t[x + 4] = (x0 - x1) * 0.70710677;
             x5 = x5 + x6;
@@ -1074,7 +1086,8 @@ dct_ii := proc(g: *mut []f32, n: usize) {
             x5 -= x7 * 0.198912367;     // rotate by pi/8
             x7 += x5 * 0.382683432;
             x5 -= x7 * 0.198912367;
-            x0 = xt - x6; xt += x6;
+            x0 = xt - x6;
+            xt += x6;
             t[x + 1] = (xt + x7) * 0.50979561;
             t[x + 2] = (x4 + x3) * 0.54119611;
             t[x + 3] = (x0 - x5) * 0.60134488;
@@ -1395,15 +1408,15 @@ check_vbr_tag := proc(frame: *[]u8, gr: *mut [4]GrInfo, tag: *mut VbrTag) -> i32
     t = frame[at..];
     tag*.frames = u32.from(t[0]*) << 24 | u32.from(t[1]*) << 16 | u32.from(t[2]*) << 8 | u32.from(t[3]*);
     at += 4;
-    if flags & 2 != 0 {                 // bytes
+    if flags & 2 != 0 { // bytes
         if frame.len - at < 4 { return 0 }
         at += 4;
     }
-    if flags & 4 != 0 {                 // table of contents
+    if flags & 4 != 0 { // table of contents
         if frame.len - at < 100 { return 0 }
         at += 100;
     }
-    if flags & 8 != 0 {                 // quality
+    if flags & 8 != 0 { // quality
         if frame.len - at < 4 { return 0 }
         at += 4;
     }
@@ -1461,10 +1474,10 @@ looks_like := proc(bytes: *[]u8) -> bool {
 };
 
 // Reads an MP3 or MP2 file; `drop` it with the same allocator.
-decode := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Sound) {
+decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(SoundError, Sound) {
     r := try open(a, bytes);
     defer r mut&.drop();
-    clip := try types.whole(Reader, a, r mut&);
+    clip := try types.whole(Reader, a, r mut&, bytes.len, limits);
     if clip.samples.len == 0 {
         clip mut&.drop(a);
         return .{ .corrupt = "the MPEG audio frames hold no samples"& };
@@ -1533,8 +1546,15 @@ open := proc(a: Allocator, bytes: *[]u8) -> Result(SoundError, Reader) {
     work := a.create(Work).ok orelse return .out_of_memory;
     work*.decoder mut&.clear();
     return Reader{
-        .a = a, .rate = sample_rate_hz(h), .channels = 1 if is_mono(h) else 2, .frames = frames,
-        .data = data, .layer = layer, .delay = delay, .block = frame_samples(h), .work = work,
+        .a = a,
+        .rate = sample_rate_hz(h),
+        .channels = 1 if is_mono(h) else 2,
+        .frames = frames,
+        .data = data,
+        .layer = layer,
+        .delay = delay,
+        .block = frame_samples(h),
+        .work = work,
     };
 };
 

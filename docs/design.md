@@ -15,8 +15,8 @@ of many sizes against the whole.
 
 **Memory is taken by `open`, never while reading.** A reader's memory
 doesn't grow with the file, and `read` can run in a sound card's callback. A
-progressive JPEG is the exception: its parts come one over the other, so
-`open` holds its coefficients.
+progressive JPEG and an interlaced PNG are the exceptions: their parts come
+one over the other, so `open` holds the coefficients or the picture.
 
 **A place in a song is exact.** `seek` goes to a frame, not near it: the
 reader goes back as far as the format's memory of earlier sound reaches (an
@@ -37,14 +37,28 @@ or reads past its bytes. *Shown by* `tests/decoders_fuzz.nox`, whole and in
 pieces with jumps; Ogg pages get their checksums made right again, so that
 the damage reaches the decoders behind them.
 
-**Sizes are checked before memory is asked for.** `image.info` gives a
-picture's size from its first bytes, and no picture may have more than 268
-million pixels. *Shown by* `tests/sizes_test.nox`, also where a `usize` has
-32 bits.
+**What a file claims costs nothing until it is checked.** Every `decode` takes
+`Limits`, and refuses a file that asks for more before it takes memory. The
+size in a file's header isn't enough to go by: a PNG of a few megabytes
+can hold gigabytes of zeros for a picture of one pixel, and a GIF of a few
+kilobytes a thousand frames of a whole screen each. So a PNG's data are
+decompressed only as its rows are made, frames count together, and a file with
+too few bytes for its size is refused by that alone. *Shown by*
+`tests/memory_test.nox`, which measures the memory, and `tests/sizes_test.nox`,
+also where a `usize` has 32 bits.
+
+**Running out of memory is an error like the others.** It leaves nothing
+behind, and never passes for a damaged file. *Shown by* `tests/memory_test.nox`,
+which lets decoders and encoders run out at each of their allocations.
 
 **An error keeps its words.** `e.describe()` says what the file does wrong.
 
 ## What a program holds
+
+**The better way is the easy one.** `image.thumbnail` reads a JPEG at a
+fraction of its size by itself, four times as fast as reading the whole photo
+and resizing it. Where that is an option of the decoder, a program has to
+know about it.
 
 **The formats are the ones the program names.** `image.png.decode` brings
 PNG and nothing else, `image.decode` every format. There is no list to
@@ -61,8 +75,8 @@ still sold (H.264, HEVC, AAC) will come from the operating system only.
 
 ## Not there yet
 
-- Only JPEG is read by rows; the other picture formats are read whole.
+- JPEG and PNG are read by rows; the other picture formats are read whole, and
+  an animation's frames are all made at once.
 - The file itself is in memory while it is read.
 - 16-bit PNGs come out as 8 bits, and colour profiles are not read.
-- The limit on a picture's size can't be changed by the call.
 - JPEG takes about twice libjpeg-turbo's time.

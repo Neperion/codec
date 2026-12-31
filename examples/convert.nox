@@ -1,0 +1,69 @@
+// Turns a picture into another format, or any sound into a WAV file:
+//
+//     nox run examples/convert.nox -- photo.webp photo.png
+//     nox run examples/convert.nox -- photo.png small.jpg 640      (at most 640 pixels wide and high)
+//     nox run examples/convert.nox -- song.mp3 song.wav
+std := import("std.nox");
+using std.prelude;
+codec := import("../codec.nox");
+image := codec.image;
+sound := codec.sound;
+
+main := proc() -> i32 {
+    args := std.os.args();
+    if args.len < 3 {
+        eprintln("convert FROM TO [SIDE]");
+        return 2;
+    }
+    s := std.Stream.blocking();
+    a := std.heap.allocator;
+    from := args[1]*;
+    to := args[2]*;
+    bytes := std.fs.read_file(s, a, from).ok orelse return problem(from, "it can't be read"&);
+    defer a.free(bytes);
+    out: *mut []u8 = undefined;
+    if to.ends_with(".wav"&) {
+        clip: sound.Sound = undefined;
+        switch sound.decode(a, bytes) {
+            .ok => read: do { clip = read }
+            .err => e: do { return problem(from, e.describe()) }
+        }
+        defer clip mut&.drop(a);
+        switch sound.wav.encode(a, clip&, .pcm16) {
+            .ok => file: do { out = file }
+            .err => e: do { return problem(to, e.describe()) }
+        }
+    } else {
+        side: u32 = u32.max;
+        if args.len > 3 { side = u32.parse(args[3]*).ok orelse return problem(args[3]*, "it isn't a number of pixels"&) }
+        pic: image.Image = undefined;
+        switch image.thumbnail(a, bytes, side) {
+            .ok => read: do { pic = read }
+            .err => e: do { return problem(from, e.describe()) }
+        }
+        defer pic mut&.drop(a);
+        switch encode(a, pic&, to) {
+            .ok => file: do { out = file }
+            .err => e: do { return problem(to, e.describe()) }
+        }
+    }
+    defer a.free(out);
+    if std.fs.write_file(s, to, out) == .err { return problem(to, "it can't be written"&) }
+    println(f"{to#s}: {out.len} bytes");
+    return 0;
+};
+
+// The picture in the format that the file's name asks for.
+encode := proc(a: std.mem.Allocator, pic: *image.Image, name: *[]u8) -> Result(image.ImageError, *mut []u8) {
+    if name.ends_with(".png"&) { return image.png.encode(a, pic) }
+    if name.ends_with(".jpg"&) or name.ends_with(".jpeg"&) { return image.jpeg.encode(a, pic) }
+    if name.ends_with(".qoi"&) { return image.qoi.encode(a, pic) }
+    if name.ends_with(".bmp"&) { return image.bmp.encode(a, pic) }
+    if name.ends_with(".tga"&) { return image.tga.encode(a, pic) }
+    return .{ .unsupported = "this writes .png, .jpg, .qoi, .bmp, .tga and .wav files"& };
+};
+
+problem := proc(name: *[]u8, why: *str) -> i32 {
+    eprintln(f"{name#s}: {why}");
+    return 1;
+};

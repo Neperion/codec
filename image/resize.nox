@@ -10,6 +10,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 Allocator := std.mem.Allocator;
 
 // The picture at `width` x `height` pixels, allocated with `a`; the one
@@ -30,11 +31,11 @@ Allocator := std.mem.Allocator;
 // programs do it, and exact: rounded once, at the end, so one colour stays
 // that colour. A pixel counts by its opacity, so the colour under
 // see-through ones doesn't show at edges.
-resize := proc(a: Allocator, from: *Image, width: u32, height: u32) -> Result(ImageError, Image) {
+resize := proc(a: Allocator, from: *Image, width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, Image) {
     if width == 0 or height == 0 or from*.width == 0 or from*.height == 0 {
         return .{ .unsupported = "a picture of no pixels"& };
     }
-    if u64.from(width) * u64.from(height) > types.MAX_PIXELS {
+    if !limits.allow(u64.from(width) * u64.from(height)) {
         return .too_large;
     }
     across := try Axis.new(a, from*.width, width);
@@ -59,7 +60,7 @@ resize := proc(a: Allocator, from: *Image, width: u32, height: u32) -> Result(Im
     defer a.free(sums);
     row := sums[w * 2..];
     held: [2]?usize = [null, null];         // which row each of the two is
-    out := try Image.new(a, width, height);
+    out := try Image.new(a, width, height, limits);
     for y: in 0..usize.from(height) {
         for s: in row { s* = [0, 0, 0, 0] }
         weights := down.weights[down.starts[y]*..down.starts[y + 1]*];

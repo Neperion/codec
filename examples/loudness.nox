@@ -1,0 +1,52 @@
+// Draws how loud a song is, a line for each second or so. It reads the song a
+// piece at a time, so one of any length takes little memory:
+//
+//     nox run examples/loudness.nox -- song.ogg
+std := import("std.nox");
+using std.prelude;
+sound := import("../sound.nox");
+
+main := proc() -> i32 {
+    args := std.os.args();
+    if args.len != 2 {
+        eprintln("loudness SONG");
+        return 2;
+    }
+    a := std.heap.allocator;
+    bytes := std.fs.read_file(std.Stream.blocking(), a, args[1]*).ok orelse return problem("the file can't be read"&);
+    defer a.free(bytes);
+    song: sound.Reader = undefined;
+    switch sound.open(a, bytes) {
+        .ok => opened: do { song = opened }
+        .err => e: do { return problem(e.describe()) }
+    }
+    defer song mut&.drop();
+    // a line for each second, or for a 40th of a longer song
+    each := u64.from(song.rate);
+    if song.frames? => all: { each = std.math.max(each, all / 40 + 1) }
+    out: [4096]f32 = undefined;
+    peak: f32 = 0;
+    next := each;
+    while true {
+        n: usize = 0;
+        switch song mut&.read(out mut&) {
+            .ok => frames: do { n = frames }
+            .err => e: do { return problem(e.describe()) }
+        }
+        for v: in out&[0..n * usize.from(song.channels)] { peak = std.math.max(peak, std.math.abs(v*)) }
+        if song.at < next and n > 0 { continue }
+        seconds := song.at / u64.from(song.rate);
+        print(f"{seconds / 60#3}:{seconds % 60#02} ");
+        for _ in 0..usize.from(std.math.min(peak, 1.0) * 60.0) { print("#") }
+        println("");
+        peak = 0;
+        next += each;
+        if n == 0 { break }
+    }
+    return 0;
+};
+
+problem := proc(why: *str) -> i32 {
+    eprintln(why);
+    return 1;
+};

@@ -13,6 +13,7 @@ export {
 Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
+Limits := types.Limits;
 
 le16 := proc(b: *[]u8, at: usize) -> u32 {
     return u32.from(b[at]*) | u32.from(b[at + 1]*) << 8;
@@ -51,21 +52,21 @@ Channel.get := proc(self: Self, v: u32, otherwise: u8) -> u8 {
 };
 
 // Reads a BMP picture; `drop` it with the same allocator.
-decode := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(ImageError, Image) {
+decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     if bytes.len < 14 + 40 {
         return .truncated;
     }
     if bytes[0]* != 'B' or bytes[1]* != 'M' {
         return .unknown_format;
     }
-    return decode_dib(a, bytes, 14, usize.from(le32(bytes, 10)), false);
+    return decode_dib(a, bytes, 14, usize.from(le32(bytes, 10)), false, limits);
 };
 
 // The bitmap whose header (BITMAPINFOHEADER or later) is at `h` and whose
 // pixels are at `data_at` (0: right after the header and palette). In an
 // icon (`icon`) the header gives twice the height, the 32-bit pixels
 // carry opacity, and a 1-bit mask after the pixels hides the rest.
-decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: usize, icon: bool) -> Result(ImageError, Image) {
+decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: usize, icon: bool, limits: Limits) -> Result(ImageError, Image) {
     if bytes.len < h + 40 {
         return .truncated;
     }
@@ -142,7 +143,7 @@ decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: 
         return .truncated;
     }
     stride := usize.from(row_bytes);
-    image := try Image.new(a, width, height);
+    image := try Image.new(a, width, height, limits);
     // 32-bit files often keep 0 in the alpha byte when they mean opaque:
     // read it only if some pixel has a nonzero alpha
     any_alpha := false;
@@ -196,8 +197,11 @@ decode_dib := proc(a: std.mem.Allocator, bytes: *[]u8, h: usize, data_at_given: 
 // The picture as a 32-bit BMP (version 5 header, with alpha), allocated
 // with `a`.
 encode := proc(a: std.mem.Allocator, image: *Image) -> Result(ImageError, *mut []u8) {
-    header := 124;
+    header: usize = 124;
     data_at := 14 + header;
+    if u64.from(image*.pixels.len) * 4 + u64.from(data_at) > u64.from(u32.max) or image*.height > u32.from(i32.max) {
+        return .too_large;              // (it says its length in 32 bits)
+    }
     size := data_at + image*.pixels.len * 4;
     out := a.alloc(u8, size).ok orelse return .out_of_memory;
     std.mem.set(out[0..data_at], 0);
