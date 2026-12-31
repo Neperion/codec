@@ -3,8 +3,8 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
-jpeg := import("jpeg.nox");
 hdr := import("hdr.nox");
+exif := import("exif.nox");
 
 export {
     Info,
@@ -77,13 +77,27 @@ sized := proc(format: Format, width: u32, height: u32, bits: u8 = 8) -> Result(I
     return Info{ .format = format, .width = width, .height = height, .bits = bits };
 };
 
-// IHDR is always the first chunk.
+// IHDR is always the first chunk, and EXIF's is before the pixels.
 png := proc(format: Format, bytes: *[]u8) -> Result(ImageError, Info) {
     if bytes.len < 25 { return .truncated }
     if !bytes[12..16].eq("IHDR"&) {
         return .{ .corrupt = "a PNG file that starts with something else"& };
     }
-    return sized(format, be32(bytes, 16), be32(bytes, 20), 16 if bytes[24]* == 16 else 8);
+    out := try sized(format, be32(bytes, 16), be32(bytes, 20), 16 if bytes[24]* == 16 else 8);
+    if format != .png { return out }
+    at: usize = 33;
+    while true {
+        if at + 8 > bytes.len { return .truncated }
+        if bytes[at + 4..at + 8].eq("IDAT"&) { return out }
+        long := usize.from(be32(bytes, at));
+        if long > bytes.len - at - 8 { return .truncated }
+        if bytes[at + 4..at + 8].eq("eXIf"&) {
+            out.orientation = exif.orientation_of(bytes[at + 8..at + 8 + long]);
+            if out.orientation >= 5 { (out.width, out.height) = (out.height, out.width) }
+            return out;
+        }
+        at += 12 + long;
+    }
 };
 
 // A BITMAPINFOHEADER at `h` (in an icon it gives twice the height).
@@ -173,7 +187,7 @@ of_jpeg := proc(bytes: *[]u8) -> Result(ImageError, Info) {
             if be16(body, 1) == 0 { return .{ .unsupported = "a JPEG whose height comes later (DNL)"& } }
             found = try sized(.jpeg, be16(body, 3), be16(body, 1));
         } else if marker == 0xe1 and body.starts_with("Exif\x00\x00"&) {
-            orientation = jpeg.exif_orientation(body[6..]);
+            orientation = exif.orientation_of(body[6..]);
         }
     }
 };

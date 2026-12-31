@@ -190,6 +190,36 @@ in_kind := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, reads: bool) -> Res
     return std.testing.expect(reads);
 };
 
+// The input is a photo's EXIF data: what is read of it is the same once it
+// has been written and read again.
+test_exif := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        file := try a.alloc(u8, 20 + input.len);
+        defer a.free(file);
+        std.mem.copy(file, "RIFF\x00\x00\x00\x00WEBPEXIF"&);
+        u32.truncate(input.len).write(file[16..20], .little);
+        std.mem.copy(file[20..], input);
+        about := image.exif(file)? orelse return .ok;
+        pic := image.Image.new(a, 1, 1).ok orelse return .ok;
+        defer pic mut&.drop(a);
+        made := image.png.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(made);
+        back := image.exif(made)? orelse return .{ .test = .failed };
+        try std.testing.expect((back.taken == null) == (about.taken == null) and (back.place == null) == (about.place == null));
+        if about.taken? => t: { try std.testing.expect(back.taken?.date == t.date and back.taken?.nanosecond == t.nanosecond and back.taken?.offset == t.offset) }
+        if about.place? => p: { try std.testing.expect(std.math.abs(back.place?.latitude - p.latitude) < 1e-7 and std.math.abs(back.place?.longitude - p.longitude) < 1e-7) }
+        if about.make? => m: { try std.testing.expect(back.make?.eq(m)) }
+        if about.description? => m: { try std.testing.expect(back.description?.eq(m)) }
+        return std.testing.expect(back.flash == about.flash and (back.iso == null) == (about.iso == null));
+    }, .{ .name = "exif"&, .max_len = 4096, .seeds = [
+        file("images/exif.jpg")[30..],
+        file("images/exif_odd.jpg")[12..],
+        file("images/exif_void.jpg")[12..],
+        file("images/exif_short.jpg")[12..],
+    ]& });
+};
+
 // A file's frames one at a time, twice: as many again, and the same end.
 test_frames := proc() -> Result(Error) {
     return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {

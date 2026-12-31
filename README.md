@@ -86,6 +86,22 @@ theirs in an ICC profile, PNG also in chunks of its own, HDR ones (PQ) too. What
 sRGB has no room for, brighter light and stronger colours, is kept in
 `RgbaFloat`, above 1 and below 0. Grey and plain numbers stay the file's own.
 
+What a camera wrote beside a photo is there too:
+
+```nox
+about := image.exif(bytes)? orelse return;      // null: the file says nothing
+about.model                                     // "iPhone 15 Pro"
+about.taken                                     // 2026-12-31, 17:05:09, and the clock's offset from UTC if the file has it
+about.exposure                                  // 0.004 seconds; .f_number, .iso, .focal_length, .lens, .flash...
+about.place                                     // .latitude and .longitude in degrees, .altitude, .direction
+
+about.place = null;                             // before it is published
+file := try image.jpeg.encode(a, pic&, .{ .exif = about });     // or png
+```
+
+A written picture says nothing of the photo unless it is given: no place by
+accident, and no old preview that shows what was cut away.
+
 `info(bytes).bits` says whether a file has more than 8 bits. Pixels of whole
 numbers are sRGB as the file has them, so changing them to or from light undoes
 the curve or does it again, and 16 bits come back as they were. `resize`,
@@ -128,9 +144,9 @@ The rows come in the kind of pixels that `rows` has: `a.alloc(u16, ...)` for
 16-bit grey.
 
 All the memory is taken by `open`: a few rows, but for an interlaced PNG or a
-progressive JPEG, whose rows aren't one after the other in the file. A JPEG's
-rows come as the file has them: `d.orientation` is how its EXIF says to turn
-them (`image.decode` and `image.thumbnail` do).
+progressive JPEG, whose rows aren't one after the other in the file. The rows
+come as the file has them: `d.orientation` is how its EXIF says to turn them
+(`image.decode` and `image.thumbnail` do).
 
 A PNG is written the same way, so a picture of any size goes from one file to
 another in a few rows' memory:
@@ -161,7 +177,7 @@ call with an allocator its thread may use.
   that colour; of `RgbaFloat`s they are of the light itself. A
   12-megapixel photo to half its size: about 0.07 s (-O fast).
 - `image.info` gives the size `decode` would, and the EXIF orientation it
-  turns a JPEG by (5 to 8: the sides change places; `width` and `height`
+  turns a JPEG or a PNG by (5 to 8: the sides change places; `width` and `height`
   are those of the upright picture). The first 128 KB of a file are nearly
   always enough; `.truncated` asks for more. To plan memory: the picture
   `decode` gives takes 4 bytes a pixel, and a JPEG next to nothing more
@@ -304,7 +320,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `colours.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `colours.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `exif.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -336,6 +352,9 @@ others.
 - `tests/colours_test.nox`: photos and pictures with colour profiles against
   littleCMS, within a level, and PNGs that say their colours in other ways
   against the published matrices and curves (`tests/make_colours.py`).
+- `tests/exif_test.nox`: what cameras write, in files made by Pillow and in ones
+  with values that say nothing, and written, which Pillow and exifread read
+  (`tests/make_exif.py`, `--check`).
 - `tests/frames_test.nox`: animations one frame at a time against all frames
   at once, cut short, and played again.
 - `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
@@ -351,6 +370,7 @@ nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
 nox test tests/pixels_test.nox
 nox test tests/colours_test.nox
+nox test tests/exif_test.nox
 nox test tests/frames_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox

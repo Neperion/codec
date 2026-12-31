@@ -9,6 +9,7 @@ using std.prelude;
 types := import("types.nox");
 kinds := import("pixels.nox");
 colouring := import("colours.nox");
+exif := import("exif.nox");
 
 export {
     decode,
@@ -21,7 +22,6 @@ export {
     encode,
     Options,
     Chroma,
-    exif_orientation,
 }
 
 Image := types.Image;
@@ -368,7 +368,7 @@ read := proc(T: type, a: Allocator, bytes: *[]u8, size: Size, whole: bool, limit
         image mut&.drop(a);
         return e;
     }
-    return orient(a, image, d.orientation, limits);
+    return exif.upright(a, image, d.orientation, limits);
 };
 
 // How wide and high a picture is made, of what the file holds (rounded up).
@@ -497,7 +497,7 @@ Decoder.markers := proc(this: *mut Self) -> Result(ImageError) {
                 if body.starts_with("JFIF\x00"&) { this*.jfif = true }
             }
             0xe1 do {
-                if body.starts_with("Exif\x00\x00"&) { this*.orientation = exif_orientation(body[6..]) }
+                if body.starts_with("Exif\x00\x00"&) { this*.orientation = exif.orientation_of(body[6..]) }
             }
             0xe2 do {
                 if body.starts_with("ICC_PROFILE\x00"&) and body.len > 14 {
@@ -1405,80 +1405,6 @@ doubled := proc(out: *mut []u8, sums: *[]u16) {
     }
 };
 
-// EXIF's orientation tag (0x0112) in IFD0, 1 when not said.
-exif_orientation := proc(tiff: *[]u8) -> u8 {
-    if tiff.len < 8 { return 1 }
-    little := tiff[0]* == 'I';
-    read16 := proc(b: *[]u8, at: usize, little: bool) -> usize {
-        if at + 2 > b.len { return 0 }
-        return usize.from(b[at]*) | usize.from(b[at + 1]*) << 8 if little else usize.from(b[at]*) << 8 | usize.from(b[at + 1]*);
-    };
-    ifd := read16(tiff, 4, little) | read16(tiff, 6, little) << 16 if little else read16(tiff, 4, little) << 16 | read16(tiff, 6, little);
-    count := read16(tiff, ifd, little);
-    for i: in 0..count {
-        at := ifd + 2 + i * 12;
-        if at + 12 > tiff.len { break }
-        if read16(tiff, at, little) == 0x0112 {
-            v := read16(tiff, at + 8, little);
-            return u8.truncate(v) if v >= 1 and v <= 8 else 1;
-        }
-    }
-    return 1;
-};
-
-with T: type {
-    // Turns the picture upright: EXIF's orientations 2 to 8 (mirrored,
-    // rotated, both).
-    orient := proc(a: Allocator, image: ImageOf(T), orientation: u8, limits: Limits) -> Result(ImageError, ImageOf(T)) {
-        if orientation <= 1 or orientation > 8 { return image }
-        w := image.width;
-        h := image.height;
-        swap := orientation >= 5;
-        copy := image;
-        out := ImageOf(T).new(a, h if swap else w, w if swap else h, limits).ok orelse return dropped(a, copy mut&);
-        for y: in 0..h {
-            for x: in 0..w {
-                // where pixel (x, y) of the stored picture goes
-                nx: u32 = x;
-                ny: u32 = y;
-                switch orientation {
-                    2 do { nx = w - 1 - x }
-                    3 do {
-                        nx = w - 1 - x;
-                        ny = h - 1 - y;
-                    }
-                    4 do { ny = h - 1 - y }
-                    5 do {
-                        nx = y;
-                        ny = x;
-                    }
-                    6 do {
-                        nx = h - 1 - y;
-                        ny = x;
-                    }
-                    7 do {
-                        nx = h - 1 - y;
-                        ny = w - 1 - x;
-                    }
-                    8 do {
-                        nx = y;
-                        ny = w - 1 - x;
-                    }
-                    else { }
-                }
-                out.pixels[usize.from(ny) * usize.from(out.width) + usize.from(nx)]* = image.pixels[usize.from(y) * usize.from(w) + usize.from(x)]*;
-            }
-        }
-        copy mut&.drop(a);
-        return out;
-    };
-
-    dropped := proc(a: Allocator, image: *mut ImageOf(T)) -> ImageError {
-        image.drop(a);
-        return .out_of_memory;
-    };
-}
-
 // ------------------------------------------------------------ writing
 
 // How finely a written picture keeps its colours: `.half` the width and
@@ -1487,8 +1413,9 @@ with T: type {
 Chroma := union { half:, full: };
 
 // `quality` as libjpeg's, 1 to 100 (75 is its default; past 95 files grow
-// a lot for little).
-Options := struct { quality: u32 = 90, chroma: Chroma = .half };
+// a lot for little). `exif`: what the file says of the photo (`image.exif`);
+// not its orientation, as the picture is upright.
+Options := struct { quality: u32 = 90, chroma: Chroma = .half, exif: ?exif.Exif = null };
 
 // JPEG's example quantization tables (Annex K.1), brightness's and the
 // colours', in natural order.
@@ -1680,7 +1607,13 @@ with T: type {
         chroma mut&.set(CHROMA_QUANT&, options.quality);
         colours := luma.ac mut&.standard(luma.dc mut&.standard(0));     // (where their tables start)
         _ = chroma.ac mut&.standard(chroma.dc mut&.standard(colours));
-        if w mut&.header(image*.width, image*.height, luma.quant&, chroma.quant&, grey, half, STANDARD_TABLES&[0..(colours if grey else 416)]) == .err { return .out_of_memory }
+        about: *mut []u8 = std.mem.empty(u8);
+        defer a.free(about);
+        if options.exif? => given: {
+            about = exif.pack(a, given&).ok orelse return .out_of_memory;
+            if about.len > 65535 - 8 { return .{ .unsupported = "EXIF data of more than 64 KB in a JPEG"& } }
+        }
+        if w mut&.header(about, image*.width, image*.height, luma.quant&, chroma.quant&, grey, half, STANDARD_TABLES&[0..(colours if grey else 416)]) == .err { return .out_of_memory }
 
         // the picture in rows of units: a block each of Y, Cb and Cr, or with
         // the colours at half size four of Y and one each. Past the picture's
@@ -1754,11 +1687,17 @@ with T: type {
 // Everything before the coded data: a JFIF file's start, the quantization
 // tables, the size and how the components are sampled, the Huffman tables,
 // and the only scan's header.
-Writer.header := proc(this: *mut Self, w: u32, h: u32, luma: *[64]u8, chroma: *[64]u8, grey: bool, half: bool, codes: *[]u8) -> Result(AllocError) {
+Writer.header := proc(this: *mut Self, about: *[]u8, w: u32, h: u32, luma: *[64]u8, chroma: *[64]u8, grey: bool, half: bool, codes: *[]u8) -> Result(AllocError) {
     a := this*.a;
     out := this*.out mut&;
     n: u8 = 1 if grey else 3;
-    try out.extend(a, "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"&);
+    if about.len == 0 { try out.extend(a, "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"&) } else {
+        // (EXIF's own segment comes first, JFIF's says nothing more)
+        long := about.len + 8;
+        try out.extend(a, [0xff, 0xd8, 0xff, 0xe1, u8.truncate(long >> 8), u8.truncate(long)]&);
+        try out.extend(a, "Exif\x00\x00"&);
+        try out.extend(a, about);
+    }
     for table: in [luma, chroma], i: in 0.. {
         if i == 1 and grey { break }
         try out.extend(a, [0xff, 0xdb, 0, 67, u8.truncate(i)]&);

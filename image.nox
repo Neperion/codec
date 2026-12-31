@@ -24,6 +24,7 @@ webp_codec := import("image/webp.nox");
 headers := import("image/info.nox");
 resizing := import("image/resize.nox");
 framing := import("image/frames.nox");
+exif_data := import("image/exif.nox");
 
 export {
     Image,
@@ -40,6 +41,10 @@ export {
     format_of,
     info,
     Info,
+    exif,
+    Exif,
+    Place,
+    Taken,
     resize,
     thumbnail,
     frames,
@@ -79,6 +84,9 @@ Info := headers.Info;
 resize := resizing.resize;
 Frame := framing.Frame;
 Area := framing.Area;
+Exif := exif_data.Exif;
+Place := exif_data.Place;
+Taken := exif_data.Taken;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
@@ -172,6 +180,23 @@ decode_as := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, limits: Limits = 
 info := proc(bytes: *[]u8) -> Result(ImageError, Info) {
     format := format_of(bytes)? orelse return .unknown_format;
     return headers.read(format, bytes);
+};
+
+// What the camera wrote beside the photo: when it was taken, with what, how
+// and where. Null for a file without such data (EXIF, in JPEG, PNG and WebP).
+// The texts in it are parts of `bytes`.
+//
+//     about := image.exif(bytes)? orelse return;
+//     about.model                             // "iPhone 15 Pro"
+//     about.taken                             // 2026-12-31 17:05:09, and the offset from UTC if it is known
+//     about.place                             // latitude and longitude in degrees
+//
+// A picture that is written says nothing of it unless `encode` is given it:
+//
+//     about.place = null;                     // (nobody needs to know where)
+//     file := try image.jpeg.encode(a, pic&, .{ .exif = about });
+exif := proc(bytes: *[]u8) -> ?Exif {
+    return exif_data.find(format_of(bytes)? orelse return null, bytes);
 };
 
 // The picture made small: at most `side` pixels wide and high, in its own

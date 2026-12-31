@@ -9,6 +9,7 @@ compress := std.compress;
 types := import("types.nox");
 kinds := import("pixels.nox");
 colouring := import("colours.nox");
+exif := import("exif.nox");
 
 export {
     decode,
@@ -118,6 +119,7 @@ Decoder := struct {
     width: u32,
     height: u32,
     row: u32 = 0,                       // rows given so far
+    orientation: u8 = 1,                // how EXIF says to turn them (1: they are upright)
     a: Allocator,
     header: Header,
     palette: [256]Rgba = [Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 }].repeat(256),
@@ -179,7 +181,7 @@ decode_as := proc(T: type, a: Allocator, bytes: *[]u8, limits: Limits = .{ }) ->
         image mut&.drop(a);
         return e;
     }
-    return image;
+    return exif.upright(a, image, d.orientation, limits);
 };
 
 // All but the pixels: the chunks, each with its checksum right, and room for
@@ -250,6 +252,9 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
                     d.key = [u16.from(body[0]*) << 8 | u16.from(body[1]*), u16.from(body[2]*) << 8 | u16.from(body[3]*), u16.from(body[4]*) << 8 | u16.from(body[5]*)];
                 }
             }
+        } else if kind.eq("eXIf"&) {
+            // (after the pixels it is too late, as in browsers)
+            if data == 0 { d.orientation = exif.orientation_of(body) }
         } else if kind.eq("IDAT"&) {
             data += u64.from(len);
         } else if kind.eq("IEND"&) {
@@ -643,8 +648,10 @@ unfilter := proc(filter: u8, line: *mut []u8, above: *[]u8, step: usize) -> bool
 
 // ---------------------------------------------------------------- writing
 
-// How a PNG is written: how hard DEFLATE looks for repeats.
-Options := struct { level: compress.flate.Level = .default };
+// How a PNG is written: how hard DEFLATE looks for repeats, and what the
+// file says of the photo (`image.exif`; not its orientation, as the picture
+// is upright).
+Options := struct { level: compress.flate.Level = .default, exif: ?exif.Exif = null };
 
 // What a written PNG holds of each pixel: its brightness or its colour,
 // opacity or not, in 8 bits each or in 16.
@@ -665,6 +672,7 @@ Encoder := struct {
     colors: ?*Colors = null,            // the palette
     pack: *mut Pack,
     lines: *mut []u8,                   // the row above, this one, and what each filter makes of it
+    about: *mut []u8 = std.mem.empty(u8),       // the EXIF data
 };
 
 // What makes chunks of the compressed rows. It stays where it was made, as
@@ -735,17 +743,21 @@ begin_as := proc(a: Allocator, out: *mut std.io.Writer, width: u32, height: u32,
     lines := a.alloc(u8, LINES * usize.from(width) * step).ok orelse return .out_of_memory;
     std.mem.set(lines, 0);
     @failed defer a.free(lines);
+    about: *mut []u8 = std.mem.empty(u8);
+    @failed defer a.free(about);
+    if options.exif? => given: { about = exif.pack(a, given&).ok orelse return .out_of_memory }
     pack := a.create(Pack).ok orelse return .out_of_memory;
     break @failed;
     pack*.out = out;
     pack*.chunk = .{ .vtable = pack_vtable&, .ctx = usize.from(pack), .buffer = pack*.buffer mut&[..] };
     pack*.deflate mut&.init(pack*.chunk mut&, options.level);
-    return Encoder{ .width = width, .height = height, .a = a, .color = color, .deep = deep, .step = step, .pack = pack, .lines = lines };
+    return Encoder{ .width = width, .height = height, .a = a, .color = color, .deep = deep, .step = step, .pack = pack, .lines = lines, .about = about };
 };
 
 // Frees what it holds. (The picture is only whole after `finish`.)
 Encoder.drop := proc(this: *mut Self) {
     this*.a.free(this*.lines);
+    this*.a.free(this*.about);
     this*.a.destroy(this*.pack);
     this* = undefined;
 };
@@ -760,6 +772,7 @@ Encoder.write_head := proc(this: *mut Self) -> Result(std.io.WriteError) {
     head[8] = 16 if this*.deep else 8;          // bits a sample
     head[9] = this*.color;
     try write_chunk(out, "IHDR"&, head&[..]);
+    if this*.about.len > 0 { try write_chunk(out, "eXIf"&, this*.about) }
     if this*.colors? => c: {
         parts: [768]u8 = undefined;
         for p: in c*.palette&[..c*.count], i: in 0.. {

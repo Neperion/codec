@@ -51,6 +51,16 @@ three curves, which cameras, phones and screens have; one that is damaged or a
 printer's changes nothing, and is no error, as in browsers. *Shown by*
 `tests/colours_test.nox`, against littleCMS.
 
+**What a photo says is kept by asking, and typed.** `image.exif` gives the
+fields people use, not a table of numbered tags: seconds, millimetres, degrees
+with their sign, a date. The camera's clock is no moment in time, as most files
+don't say its offset from UTC, so `taken.moment()` is null then instead of a time
+that is hours off. Values that cameras write for "unknown" (a fraction over 0, the
+year 0, a receiver without a place) are null too. `encode` writes only what it is
+given, and from the same fields: no makers' notes that break when they are moved,
+no preview of the photo before it was cropped, no home address in an
+upload. *Shown by* `tests/exif_test.nox`.
+
 **Writing takes rows too.** `image.png.begin` writes to an `io.Writer` as the
 rows come, and `image.png.encode` is the same writer given all of them. What a
 file holds (colours or grey, opacity or not) is said at the start then, as
@@ -100,8 +110,8 @@ know about it.
 **The formats are the ones the program names.** `image.png.decode` brings
 PNG and nothing else, `image.decode` every format. There is no list to
 register a decoder in, or to forget to take one out of. A program that only
-reads PNG is 59 KB (`-O small`; 24 of them are for colour profiles), one with
-every picture format 158 KB.
+reads PNG is 61 KB (`-O small`; 24 of them are for colour profiles), one with
+every picture format 159 KB.
 
 **No settings outside the call.** Nothing global changes what a call does,
 so any number of threads can read at once. *Shown by* the last part of

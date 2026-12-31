@@ -32,6 +32,11 @@ never does.
   PNGs with `gAMA` and `cHRM` or `cICP` (HDR with PQ). `RgbaFloat` keeps what sRGB
   has no room for. `decode_as([4]u8, a, bytes)` gives a file's own numbers, for
   pictures that aren't colours, as grey does.
+- **What cameras write beside a photo**: `image.exif(bytes)` gives when, with what,
+  how and where it was taken, from JPEG, PNG and WebP, and `encode`'s `.exif` option
+  writes it into a JPEG or a PNG. Without it a written picture says nothing.
+- A PNG with an EXIF orientation is turned upright, as browsers and `jpeg` do,
+  and `image.info` reads a PNG up to its pixels for it.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.
