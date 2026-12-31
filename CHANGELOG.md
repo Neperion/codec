@@ -27,6 +27,11 @@ never does.
   light. `png.encode` writes 16 bits for the pixels that have them, `image.convert`
   makes one kind of another, and `image.info` says a file's `.bits`. A JPEG's
   brightness alone (`u8`) takes half the time of its colours.
+- **Colour profiles are read**: a photo in Display P3 (iPhones) or Adobe RGB comes
+  out as sRGB with the colours it should have, from JPEG, PNG and WebP, and so do
+  PNGs with `gAMA` and `cHRM` or `cICP` (HDR with PQ). `RgbaFloat` keeps what sRGB
+  has no room for. `decode_as([4]u8, a, bytes)` gives a file's own numbers, for
+  pictures that aren't colours, as grey does.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.

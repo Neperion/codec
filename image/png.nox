@@ -8,6 +8,7 @@ using std.prelude;
 compress := std.compress;
 types := import("types.nox");
 kinds := import("pixels.nox");
+colouring := import("colours.nox");
 
 export {
     decode,
@@ -130,6 +131,7 @@ Decoder := struct {
     row_size: usize = 0,              // the bytes of one of them, with its filter
     whole: *mut []Rgba = std.mem.empty(Rgba),   // an interlaced picture: its last pass has pixels in every other row
     whole16: *mut []Rgba16 = std.mem.empty(Rgba16),     // or this, for samples of 16 bits
+    tint: ?*mut colouring.Colours = null,       // what the file's colours are, unless they are sRGB's
     failed: ?ImageError = null,
 };
 
@@ -192,6 +194,7 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     data: u64 = 0;                      // the bytes of the IDAT chunks
     at := SIGNATURE.len;
     ended := false;
+    said: Said = .{ };
     while !ended {
         if at + 12 > bytes.len {
             return .truncated;
@@ -234,6 +237,8 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
             for i: in 0..palette_size {
                 d.palette[i] = .{ .r = body[i * 3]*, .g = body[i * 3 + 1]*, .b = body[i * 3 + 2]*, .a = 255 };
             }
+        } else if kind.eq("cICP"&) or kind.eq("iCCP"&) or kind.eq("sRGB"&) or kind.eq("gAMA"&) or kind.eq("cHRM"&) {
+            said mut&.chunk(kind, body);
         } else if kind.eq("tRNS"&) {
             if header? => h: {
                 if h.color == 3 {
@@ -286,7 +291,10 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     row := h.row_bytes(h.width);
     room := row * (1 + std.math.min(std.math.max(BATCH / row, 1), u64.from(h.height)));
     if room > u64.from(usize.max) { return .out_of_memory }
+    d.tint = said&.colours(a, h.color == 0 or h.color == 4).ok orelse return .out_of_memory;
+    @failed defer if d.tint? => tint: { a.destroy(tint) };
     flow := a.create(Flow).ok orelse return .out_of_memory;
+    break @failed;
     flow*.bytes = bytes;
     flow*.at = SIGNATURE.len;
     flow*.chunk = ""&;
@@ -303,12 +311,66 @@ read_head := proc(a: Allocator, bytes: *[]u8, limits: Limits) -> Result(ImageErr
     return d;
 };
 
+// What the chunks about colours say.
+Said := struct {
+    numbers: ?[2]u8 = null,             // cICP: the colours and the curve
+    profile: *[]u8 = ""&,               // iCCP's, compressed
+    srgb: bool = false,
+    gamma: ?f64 = null,
+    places: ?[4][2]f64 = null,          // cHRM: x and y of red, green, blue and white
+};
+
+Said.chunk := proc(this: *mut Self, kind: *[]u8, body: *[]u8) {
+    if kind.eq("cICP"&) {
+        // (its third number is 0: red, green and blue; the last 1: all of the range)
+        if body.len == 4 and body[2]* == 0 and body[3]* == 1 { this*.numbers = [body[0]*, body[1]*] }
+    } else if kind.eq("iCCP"&) {
+        // a name of up to 79 bytes, a 0, and 0 for zlib
+        for b: in body[..std.math.min(body.len, 80)], i: usize in 0.. {
+            if b* == 0 {
+                if body.len > i + 2 and body[i + 1]* == 0 { this*.profile = body[i + 2..] }
+                break;
+            }
+        }
+    } else if kind.eq("sRGB"&) {
+        this*.srgb = true;
+    } else if kind.eq("gAMA"&) {
+        if body.len == 4 { this*.gamma = f64.from(big32(body, 0)) / 100000.0 }
+    } else if body.len == 32 {
+        part := proc(b: *[]u8, i: usize) -> f64 { return f64.from(big32(b, i * 4)) / 100000.0 };
+        this*.places = [[part(body, 2), part(body, 3)], [part(body, 4), part(body, 5)], [part(body, 6), part(body, 7)], [part(body, 0), part(body, 1)]];
+    }
+};
+
+// Which colours those are, null for sRGB's. The first of cICP, iCCP, sRGB
+// and gAMA with cHRM counts, as PNG says.
+Said.colours := proc(this: *Self, a: Allocator, grey: bool) -> Result(std.mem.AllocError, ?*mut colouring.Colours) {
+    if this*.numbers? => n: {
+        if (try colouring.from_numbers(a, n[0], n[1]))? => known: { return .{ .ok = known.colours } }
+    }
+    if this*.profile.len > 0 {
+        // (one that is damaged or endless says nothing)
+        switch compress.zlib.decompress(a, this*.profile, .{ .max_size = 4 << 20 }) {
+            .ok => profile: do {
+                defer a.free(profile);
+                return colouring.from_profile(a, profile, grey);
+            }
+            .err => why: do {
+                if why == .alloc { return .out_of_memory }
+            }
+        }
+    }
+    if this*.srgb or this*.gamma == null and this*.places == null { return .{ .ok = null } }
+    return colouring.from_primaries(a, this*.gamma, this*.places);
+};
+
 // Frees what the decoder holds (not `bytes`).
 Decoder.drop := proc(this: *mut Self) {
     if this*.flow? => flow: { this*.a.destroy(flow) }
     if this*.lines.len > 0 { this*.a.free(this*.lines) }
     if this*.whole.len > 0 { this*.a.free(this*.whole) }
     if this*.whole16.len > 0 { this*.a.free(this*.whole16) }
+    if this*.tint? => tint: { this*.a.destroy(tint) }
     this* = undefined;
 };
 
@@ -320,23 +382,23 @@ with T: type {
         w := usize.from(this*.width);
         most := std.math.min(out.len / w, usize.from(this*.height - this*.row));
         if this*.header.interlaced and this*.row == 0 and this*.failed == null {
-            made := this.passes(this*.whole16) if this*.header.depth == 16 else this.passes(this*.whole);
+            made := this.passes(this*.whole16, false) if this*.header.depth == 16 else this.passes(this*.whole, false);
             if made.err => e: { this*.failed = e }
         }
         if this*.failed? => e: { return e }
         if this*.header.interlaced {
             from := usize.from(this*.row) * w;
             if this*.header.depth == 16 {
-                for p: in this*.whole16[from..from + most * w], o: in out { o* = kinds.to(T, p*) }
+                this.finished(this*.whole16[from..from + most * w], out[..most * w]);
             } else {
-                for p: in this*.whole[from..from + most * w], o: in out { o* = kinds.to(T, p*) }
+                this.finished(this*.whole[from..from + most * w], out[..most * w]);
             }
             this*.row += u32.truncate(most);
             return most;
         }
         for y: in 0..most {
             switch this.line() {
-                .ok => line: do { this.convert(line, out[y * w..(y + 1) * w]) }
+                .ok => line: do { this.convert(line, out[y * w..(y + 1) * w], true) }
                 .err => e: do {
                     this*.failed = e;
                     if y > 0 { return y }
@@ -352,7 +414,7 @@ with T: type {
     // The whole picture into `out`.
     Decoder.all := proc(this: *mut Self, out: *mut []T) -> Result(ImageError) {
         if this*.header.interlaced {
-            return this.passes(out);
+            return this.passes(out, true);
         }
         w := usize.from(this*.width);
         while usize.from(this*.row) * w < out.len {
@@ -362,8 +424,9 @@ with T: type {
         return .ok;
     };
 
-    // The seven passes of an interlaced picture into `out`.
-    Decoder.passes := proc(this: *mut Self, out: *mut []T) -> Result(ImageError) {
+    // The seven passes of an interlaced picture into `out`, as sRGB (`right`)
+    // or as the file has its colours.
+    Decoder.passes := proc(this: *mut Self, out: *mut []T, right: bool) -> Result(ImageError) {
         h := this*.header;
         bits := channels_of(h.color) * usize.from(h.depth);
         for p: in PASSES& {
@@ -377,7 +440,7 @@ with T: type {
                 x: usize = 0;
                 while x < usize.from(columns) {
                     n := std.math.min(usize.from(columns) - x, some.len);
-                    this.convert(line[x * bits / 8..], some mut&[..n]);
+                    this.convert(line[x * bits / 8..], some mut&[..n], right);
                     for q: in some&[..n], k: in x.. { row[usize.from(p*[0]) + k * usize.from(p*[2])]* = q* }
                     x += n;
                 }
@@ -388,8 +451,17 @@ with T: type {
         return .ok;
     };
 
-    // A row's bytes as pixels.
-    Decoder.convert := proc(this: *Self, line: *[]u8, out: *mut []T) {
+    // A row's bytes as pixels, as sRGB (`right`) or as the file has its
+    // colours.
+    Decoder.convert := proc(this: *Self, line: *[]u8, out: *mut []T, right: bool) {
+        if kinds.is_colour(T) {
+            if right {
+                if this*.tint? => tint: {
+                    if this*.header.depth == 16 { this.in_parts(Rgba16, tint, line, out) } else { this.in_parts(Rgba, tint, line, out) }
+                    return;
+                }
+            }
+        }
         h := this*.header;
         if h.depth == 16 {
             spread(u16, h.color, line, out);
@@ -409,6 +481,20 @@ with T: type {
         }
     };
 
+    // The same by way of `S`s, a few at a time: the file's colours, which then
+    // become sRGB's.
+    Decoder.in_parts := proc(this: *Self, S: type, tint: *colouring.Colours, line: *[]u8, out: *mut []T) {
+        bits := channels_of(this*.header.color) * usize.from(this*.header.depth);
+        some: [128]S = undefined;
+        x: usize = 0;
+        while x < out.len {
+            n := std.math.min(out.len - x, some.len);
+            this.convert(line[x * bits / 8..], some mut&[..n], false);
+            tint.turn(T, some&[..n], out[x..x + n]);
+            x += n;
+        }
+    };
+
     // Takes the opacity off the pixels that have tRNS's colour.
     Decoder.see_through := proc(this: *Self, S: type, line: *[]u8, out: *mut []T) {
         if !kinds.is_grey(T) {
@@ -417,7 +503,9 @@ with T: type {
             for p: in out, x: in 0.. {
                 same := true;
                 for c: in 0..n { same = same and u16.from(number(S, line, x * n + c)) == key[c] }
-                if same { p*.a = 0 }
+                if same {
+                    if kinds.is_four(T) { p*[3] = 0 } else { p*.a = 0 }
+                }
             }
         }
     };
@@ -442,7 +530,7 @@ with T: type {
                 }
             }
             else {
-                if T == Rgba and S == u8 {
+                if (T == Rgba or T == [4]u8) and S == u8 {
                     std.mem.copy(std.mem.mut_bytes_of(out), line[..out.len * 4]);
                 } else {
                     for p: in out, i: in 0.. {
@@ -451,6 +539,19 @@ with T: type {
                 }
             }
         }
+    };
+}
+
+with S: type, T: type {
+    // The file's colours in the kind that `out` has.
+    Decoder.finished := proc(this: *Self, from: *[]S, out: *mut []T) {
+        if kinds.is_colour(T) {
+            if this*.tint? => tint: {
+                tint.turn(T, from, out);
+                return;
+            }
+        }
+        for p: in from, o: in out { o* = kinds.to(T, p*) }
     };
 }
 
@@ -918,10 +1019,10 @@ with T: type {
         if !kinds.is_grey(T) {
             for p: in image*.pixels {
                 opaque = opaque and kinds.opaque(p*);
-                grey = grey and p*.r == p*.g and p*.g == p*.b;
+                grey = grey and kinds.colourless(p*);
             }
         }
-        deep := T != u8 and T != Rgba;
+        deep := T != u8 and T != Rgba and T != [4]u8;
         colors: Colors = .{ };
         indexed := false;
         if T == Rgba { indexed = !grey and colors mut&.find(image*.pixels) }

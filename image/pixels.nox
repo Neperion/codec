@@ -4,10 +4,13 @@
 //   Rgba         red, green, blue and opacity, 8 bits each: what `decode` gives
 //   Rgba16       the same, 16 bits each
 //   RgbaFloat    linear light as f32
+//   [4]u8, [4]u16    four numbers that aren't a colour
 //
-// The ones of whole numbers are sRGB, as nearly every file is; floats are the
-// light itself, which is what adding and averaging want, and what a GPU
-// works with. Changing the kind undoes the curve or does it again.
+// The colours of whole numbers are sRGB, as nearly every file is; floats are
+// the light itself, which is what adding and averaging want, and what a GPU
+// works with. Changing the kind undoes the curve or does it again. Greys and
+// the ones of four numbers are what the file has, whatever it says of its
+// colours: a height is a height.
 std := import("std.nox");
 using std.prelude;
 
@@ -17,8 +20,13 @@ export {
     RgbaFloat,
     is_pixel,
     is_grey,
+    is_colour,
+    is_four,
     colour_of,
     opaque,
+    colourless,
+    part,
+    resized,
     to,
 }
 
@@ -38,9 +46,11 @@ V := Vec(4, f32);
 
 is_grey := proc(T: type) -> compl bool { return T == u8 or T == u16 };
 
-is_pixel := proc(T: type) -> compl bool {
-    return is_grey(T) or T == Rgba or T == Rgba16 or T == RgbaFloat;
-};
+is_colour := proc(T: type) -> compl bool { return T == Rgba or T == Rgba16 or T == RgbaFloat };
+
+is_four := proc(T: type) -> compl bool { return T == [4]u8 or T == [4]u16 };
+
+is_pixel := proc(T: type) -> compl bool { return is_grey(T) or is_colour(T) or is_four(T) };
 
 // The colour kind whose samples are `S`s.
 colour_of := proc(S: type) -> type { return Rgba if S == u8 else Rgba16 };
@@ -55,6 +65,11 @@ with T: type {
     to := proc.inline(U: type, p: T) -> U {
         if T == U {
             return p;
+        } else if is_four(T) {
+            return to(U, colour_of(T.child){ .r = p[0], .g = p[1], .b = p[2], .a = p[3] });
+        } else if is_four(U) {
+            q := to(colour_of(U.child), p);
+            return [q.r, q.g, q.b, q.a];
         } else if U == RgbaFloat {
             if is_grey(T) {
                 g := lit(p);
@@ -94,7 +109,20 @@ with T: type {
 
     // Whether nothing shows through it.
     opaque := proc.inline(p: T) -> bool {
-        if is_grey(T) { return true } else if T == RgbaFloat { return p.a >= 1 } else { return p.a == p.a.type.max }
+        if is_grey(T) {
+            return true;
+        } else if is_four(T) {
+            return p[3] == T.child.max;
+        } else if T == RgbaFloat {
+            return p.a >= 1;
+        } else {
+            return p.a == p.a.type.max;
+        }
+    };
+
+    // Whether its red, green and blue are the same.
+    colourless := proc.inline(p: T) -> bool {
+        if is_grey(T) { return true } else if is_four(T) { return p[0] == p[1] and p[1] == p[2] } else { return p.r == p.g and p.g == p.b }
     };
 
     // 8 bits as 16 or 16 as 8, to the nearest.

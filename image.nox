@@ -114,7 +114,8 @@ format_of := proc(bytes: *[]u8) -> ?Format {
 };
 
 // Reads a picture in any format this library knows; `drop` it with the same
-// allocator.
+// allocator. Its colours are sRGB's: those of a file that says that its own are
+// others (a photo in Display P3 or Adobe RGB) are changed into them.
 decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
     format := format_of(bytes)? orelse return .unknown_format;
     switch format {
@@ -136,6 +137,7 @@ decode := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Res
 //     Rgba16       16 bits of each
 //     RgbaFloat    linear light, with what is brighter than white
 //     u8, u16      grey, of 8 or 16 bits
+//     [4]u8        four numbers that aren't a colour (a normal map); [4]u16
 //
 // What the file has more of is kept: all bits of a 16-bit PNG, all light of
 // an HDR picture. `info` says how many bits those are.
@@ -152,6 +154,7 @@ decode_as := proc(T: type, a: std.mem.Allocator, bytes: *[]u8, limits: Limits = 
             .png do { return png.decode_as(T, a, bytes, limits) }
             .jpeg do { return jpeg.decode_as(T, a, bytes, limits) }
             .hdr do { return hdr.decode_as(T, a, bytes, limits) }
+            .webp do { return webp.decode_as(T, a, bytes, limits) }
             else { }
         }
         // (all the others have 8 bits)

@@ -8,6 +8,7 @@ std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 kinds := import("pixels.nox");
+colouring := import("colours.nox");
 
 export {
     decode,
@@ -265,6 +266,8 @@ Decoder := struct {
     jfif: bool = false,
     orientation: u8 = 1,            // EXIF's (1: upright)
     eob_run: u32 = 0,
+    profile: *mut []u8 = std.mem.empty(u8),    // the ICC profile, put together
+    tint: ?*mut colouring.Colours = null,       // what its colours are, unless they are sRGB's
     tabled: bool = false,           // a DHT came (Motion JPEG's frames leave them out)
     scanned: bool = false,          // a scan came: a file that ends now has a picture
     cut: bool = false,              // a scan's data ended before its picture did
@@ -322,6 +325,8 @@ Decoder.drop := proc(this: *mut Self) {
     }
     if this*.lines.len > 0 { this*.a.free(this*.lines) }
     if this*.sums.len > 0 { this*.a.free(this*.sums) }
+    if this*.profile.len > 0 { this*.a.free(this*.profile) }
+    if this*.tint? => tint: { this*.a.destroy(tint) }
 };
 
 big16 := proc(b: *[]u8, at: usize) -> usize {
@@ -400,6 +405,9 @@ open := proc(a: Allocator, bytes: *[]u8, size: Size, limits: Limits = .{ }) -> R
 Decoder.begin := proc(this: *mut Self) -> Result(ImageError) {
     try this.markers();
     if !this*.scanned { return .truncated }
+    if this*.profile.len > 0 and this*.count < 4 {
+        this*.tint = colouring.from_profile(this*.a, this*.profile, this*.count == 1).ok orelse return .out_of_memory;
+    }
     return this.make_room();
 };
 
@@ -491,6 +499,11 @@ Decoder.markers := proc(this: *mut Self) -> Result(ImageError) {
             0xe1 do {
                 if body.starts_with("Exif\x00\x00"&) { this*.orientation = exif_orientation(body[6..]) }
             }
+            0xe2 do {
+                if body.starts_with("ICC_PROFILE\x00"&) and body.len > 14 {
+                    if !this.more_profile(body[14..], body[12]* == 1) { return .out_of_memory }
+                }
+            }
             0xee do {
                 if body.len >= 12 and body.starts_with("Adobe"&) { this*.adobe = body[11]* }
             }
@@ -499,6 +512,19 @@ Decoder.markers := proc(this: *mut Self) -> Result(ImageError) {
     }
     this*.at = at;
     return .ok;
+};
+
+// The next part of the ICC profile, which comes in parts of 64 KB in turn.
+// False when there is no memory for it. (One of over 4 MB is left out.)
+Decoder.more_profile := proc(this: *mut Self, part: *[]u8, first: bool) -> bool {
+    before := this*.profile.len;
+    if first == (before > 0) or before + part.len > 4 << 20 { return true }
+    room := this*.a.alloc(u8, before + part.len).ok orelse return false;
+    std.mem.copy(room, this*.profile);
+    std.mem.copy(room[before..], part);
+    if before > 0 { this*.a.free(this*.profile) }
+    this*.profile = room;
+    return true;
 };
 
 // Where the coded data at `at` ends: the next marker that isn't an RSTn.
@@ -919,7 +945,8 @@ with T: type {
         }
         lines: [4]*[]u8 = [all[0..0]].repeat(4);
         for k: in 0..this*.count { lines[k] = this.line(this*.comps[k]&, y, all[k * w..(k + 1) * w]) }
-        if T == Rgba {
+        tint: ?*mut colouring.Colours = this*.tint if kinds.is_colour(T) else null;
+        if T == Rgba and tint == null {
             this.together(lines&, 0, out);
         } else {
             some: [256]Rgba = undefined;
@@ -927,7 +954,9 @@ with T: type {
             while x < w {
                 n := std.math.min(w - x, some.len);
                 this.together(lines&, x, some mut&[..n]);
-                for p: in some&[..n], o: in out[x..] { o* = kinds.to(T, p*) }
+                if tint? => t: { t.turn(T, some&[..n], out[x..x + n]) } else {
+                    for p: in some&[..n], o: in out[x..] { o* = kinds.to(T, p*) }
+                }
                 x += n;
             }
         }
@@ -1640,7 +1669,7 @@ with T: type {
         }
         grey := true;
         if !kinds.is_grey(T) {
-            for p: in image*.pixels { grey = grey and p*.r == p*.g and p*.g == p*.b }
+            for p: in image*.pixels { grey = grey and kinds.colourless(p*) }
         }
         half := !grey and options.chroma == .half;
         w := Writer{ .a = a };

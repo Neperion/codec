@@ -49,7 +49,11 @@ with T: type {
         b := f64.from(want.b) / 65535.0;
         a := f64.from(want.a) / 65535.0;
         grey := 0.299 * r + 0.587 * g + 0.114 * b;
-        if T == u8 {
+        if T.kind == .array {
+            most := f64.from(T.child.max);
+            half := 0.5 + 1e-9;
+            return near(f64.from(p[0]), r * most, half) and near(f64.from(p[1]), g * most, half) and near(f64.from(p[2]), b * most, half) and near(f64.from(p[3]), a * most, half);
+        } else if T == u8 {
             return near(f64.from(p), grey * 255.0, 0.51);           // (rounded twice)
         } else if T == u16 {
             return near(f64.from(p), grey * 65535.0, 1.1);          // (its weights are of 65536)
@@ -101,6 +105,8 @@ test_png_in_every_kind := proc() -> Result(Error) {
         try reads(Rgba, bytes, raw);
         try reads(Rgba16, bytes, raw);
         try reads(RgbaFloat, bytes, raw);
+        try reads([4]u8, bytes, raw);
+        try reads([4]u16, bytes, raw);
     }
     return .ok;
 };
@@ -128,6 +134,8 @@ test_every_format := proc() -> Result(Error) {
     try others(u16);
     try others(Rgba);
     try others(Rgba16);
+    try others([4]u8);
+    try others([4]u16);
     return others(RgbaFloat);
 };
 
@@ -232,6 +240,8 @@ test_png_written := proc() -> Result(Error) {
         try round(Rgba, bytes, 8);
         try round(Rgba16, bytes, 16);
         try round(RgbaFloat, bytes, 16);
+        try round([4]u8, bytes, 8);
+        try round([4]u16, bytes, 16);
     }
     return .ok;
 };
@@ -302,6 +312,13 @@ test_hdr_and_jpeg_written := proc() -> Result(Error) {
 
 // ---- resizing
 
+with T: type {
+    // Its second number (a grey's one).
+    middle := proc(p: T) -> f64 {
+        if T.kind == .int { return f64.from(p) } else if T.kind == .array { return f64.from(p[1]) } else { return f64.from(p.g) }
+    };
+}
+
 // Halved, each pixel is the average of four; one colour stays that colour
 // at any size.
 halved := proc(T: type) -> Result(Error) {
@@ -317,8 +334,8 @@ halved := proc(T: type) -> Result(Error) {
             got := small&.at(x, y);
             four := [large&.at(2 * x, 2 * y), large&.at(2 * x + 1, 2 * y), large&.at(2 * x, 2 * y + 1), large&.at(2 * x + 1, 2 * y + 1)];
             sum: f64 = 0;
-            for p: in four { sum += f64.from(p) if T.kind == .int else f64.from(p.g) }
-            value := f64.from(got) if T.kind == .int else f64.from(got.g);
+            for p: in four { sum += middle(p) }
+            value := middle(got);
             try expect(near(value, sum / 4.0, 1e-6 if T == RgbaFloat else 0.5));
         }
     }
@@ -339,6 +356,8 @@ test_resized := proc() -> Result(Error) {
     try halved(u16);
     try halved(Rgba);
     try halved(Rgba16);
+    try halved([4]u8);
+    try halved([4]u16);
     return halved(RgbaFloat);
 };
 

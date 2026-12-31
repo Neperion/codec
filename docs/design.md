@@ -39,6 +39,18 @@ into every one, and the common one has the short name. Floats are always
 linear light and whole numbers always sRGB, so nobody adds up the wrong
 one. *Shown by* `tests/pixels_test.nox`.
 
+**Colours come out right without asking.** Most decoders hand over a file's
+numbers and leave its colour profile to the program, and most programs forget
+it: photos of every iPhone since 2016 are pale there. Here `decode` reads the
+profile and gives sRGB, which is what a screen, a GPU's texture and every other
+picture in the program are. It costs nothing for a file that is sRGB already
+(nearly all), and 5 ns a pixel for one that isn't: under a third of littleCMS's
+time. Numbers that aren't colours have pixels of their own, `[4]u8`, instead of
+an option that is easy to forget. Read are the profiles of three colours and
+three curves, which cameras, phones and screens have; one that is damaged or a
+printer's changes nothing, and is no error, as in browsers. *Shown by*
+`tests/colours_test.nox`, against littleCMS.
+
 **Writing takes rows too.** `image.png.begin` writes to an `io.Writer` as the
 rows come, and `image.png.encode` is the same writer given all of them. What a
 file holds (colours or grey, opacity or not) is said at the start then, as
@@ -88,7 +100,8 @@ know about it.
 **The formats are the ones the program names.** `image.png.decode` brings
 PNG and nothing else, `image.decode` every format. There is no list to
 register a decoder in, or to forget to take one out of. A program that only
-reads PNG is 35 KB (`-O small`), one with every picture format 133 KB.
+reads PNG is 59 KB (`-O small`; 24 of them are for colour profiles), one with
+every picture format 158 KB.
 
 **No settings outside the call.** Nothing global changes what a call does,
 so any number of threads can read at once. *Shown by* the last part of
@@ -103,4 +116,6 @@ still sold (H.264, HEVC, AAC) will come from the operating system only.
 - JPEG and PNG are read by rows, and PNG is written so; the other picture
   formats are read and written whole.
 - The file itself is in memory while it is read.
-- Colour profiles are not read: every file counts as sRGB.
+- Profiles that are tables (printers', and those of CMYK JPEGs) are not read, nor
+  HLG and the profiles of animations: such files count as sRGB. HDR pictures as
+  8 or 16 bits lose what is brighter than white; nothing is toned down for it.

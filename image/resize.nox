@@ -39,7 +39,8 @@ with T: type {
     // programs do it, or light, for a picture of `RgbaFloat`s. The ones of whole
     // numbers are exact, rounded once, at the end, so one colour stays that
     // colour. A pixel counts by its opacity, so the colour under see-through
-    // ones doesn't show at edges.
+    // ones doesn't show at edges; four numbers that aren't a colour ([4]u8,
+    // [4]u16) are averaged each by itself.
     resize := proc(a: Allocator, from: *ImageOf(T), width: u32, height: u32, limits: Limits = .{ }) -> Result(ImageError, ImageOf(T)) {
         if width == 0 or height == 0 or from*.width == 0 or from*.height == 0 {
             return .{ .unsupported = "a picture of no pixels"& };
@@ -54,15 +55,17 @@ with T: type {
         // (a sum of 255 * 255 for each part of the whole must fit in 64 bits,
         // or of 65535 * 65535; only a line made into a line the other way comes
         // near)
-        room: u64 = 1 << 32 if T == u16 or T == types.Rgba16 else 1 << 47;
+        room: u64 = 1 << 32 if T == u16 or T == types.Rgba16 or T == [4]u16 else 1 << 47;
         if across.total > room / down.total {
             return .too_large;
         }
-        opaque := true;
-        for p: in from*.pixels {
-            if !kinds.opaque(p*) {
-                opaque = false;
-                break;
+        opaque := true;             // (or opacity is only one more number)
+        if kinds.is_colour(T) {
+            for p: in from*.pixels {
+                if !kinds.opaque(p*) {
+                    opaque = false;
+                    break;
+                }
             }
         }
         w := usize.from(width);
@@ -102,6 +105,10 @@ with T: type {
 average := proc.inline(T: type, s: Sum(T), total: Sum(T).child, opaque: bool) -> T {
     if kinds.is_grey(T) {
         return T.truncate((s[0] + total / 2) / total);
+    } else if kinds.is_four(T) {
+        out: T = undefined;
+        for o: in out mut&, one: in s { o* = T.child.truncate((one + total / 2) / total) }
+        return out;
     } else {
         whole := total if opaque else s[3];
         if whole == 0 { return .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
@@ -191,7 +198,7 @@ Axis.drop := proc(this: *mut Self, a: Allocator) {
 // The sums across one row, each colour by its opacity.
 sum := proc(T: type, across: *Axis, pixels: *[]T, out: *mut []Sum(T)) {
     Whole := Sum(T).child;
-    if kinds.is_grey(T) {
+    if !kinds.is_colour(T) {
         sum_opaque(T, across, pixels, out);
     } else {
         for o: in out, x: in 0.. {
@@ -221,6 +228,8 @@ sum_opaque := proc(T: type, across: *Axis, pixels: *[]T, out: *mut []Sum(T)) {
             n := Whole.from(weight*);
             if kinds.is_grey(T) {
                 made[0] += Whole.from(p) * n;
+            } else if kinds.is_four(T) {
+                for m: in made mut&, v: in p { m* += Whole.from(v) * n }
             } else {
                 made[0] += Whole.from(p.r) * n;
                 made[1] += Whole.from(p.g) * n;

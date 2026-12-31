@@ -78,6 +78,13 @@ shown := try image.convert(image.Rgba, a, heights&);        // the same picture 
 | `Rgba16` | 16 bits of each (RGBA16) |
 | `RgbaFloat` | linear light, 1 is white, opacity from 0 to 1 (RGBA32F) |
 | `u8`, `u16` | grey: a colour's brightness as JPEG has it |
+| `[4]u8`, `[4]u16` | four numbers that aren't a colour: normal maps, masks |
+
+Colours are sRGB's, whatever the file's are: a photo from an iPhone (Display P3)
+or a camera (Adobe RGB) looks as it should, not paler. JPEG, PNG and WebP say
+theirs in an ICC profile, PNG also in chunks of its own, HDR ones (PQ) too. What
+sRGB has no room for, brighter light and stronger colours, is kept in
+`RgbaFloat`, above 1 and below 0. Grey and plain numbers stay the file's own.
 
 `info(bytes).bits` says whether a file has more than 8 bits. Pixels of whole
 numbers are sRGB as the file has them, so changing them to or from light undoes
@@ -297,7 +304,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `colours.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -326,6 +333,9 @@ others.
   type against what ImageMagick reads, a JPEG's brightness against libjpeg's,
   each kind made of each other by its definition, all 65,536 values there and
   back, written, by rows and resized.
+- `tests/colours_test.nox`: photos and pictures with colour profiles against
+  littleCMS, within a level, and PNGs that say their colours in other ways
+  against the published matrices and curves (`tests/make_colours.py`).
 - `tests/frames_test.nox`: animations one frame at a time against all frames
   at once, cut short, and played again.
 - `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
@@ -340,6 +350,7 @@ nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
 nox test tests/pixels_test.nox
+nox test tests/colours_test.nox
 nox test tests/frames_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox

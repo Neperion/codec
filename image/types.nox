@@ -62,9 +62,10 @@ Limits.allow := proc(self: Self, pixels: u64, size: usize = 4) -> bool {
 };
 
 // A picture whose pixels are `T`s: `width` x `height` of them, rows from the
-// top. `T` is Rgba, Rgba16 or RgbaFloat, or for grey ones u8 or u16.
+// top. `T` is Rgba, Rgba16 or RgbaFloat, for grey ones u8 or u16, and for
+// pictures of something other than colours [4]u8 or [4]u16.
 ImageOf := proc(T: type) -> type {
-    builtin.require(kinds.is_pixel(T), "a picture's pixels are Rgba, Rgba16 or RgbaFloat, or u8 or u16 for grey");
+    builtin.require(kinds.is_pixel(T), "a picture's pixels are Rgba, Rgba16 or RgbaFloat, u8 or u16 for grey, or [4]u8 or [4]u16 for other numbers");
     return struct {
         width: u32,
         height: u32,
