@@ -1,0 +1,136 @@
+// Animations one frame at a time (`image.frames`): the same frames as all at
+// once, what each says it changes, going back to the first, files that end
+// too soon, and pictures that don't move.
+//
+//     nox test tests/frames_test.nox           (from the library's folder)
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+ANIMATED := [
+    file("images/still.gif"),
+    file("images/anim.gif"),
+    file("images/anim_lossless.webp"),
+    file("images/anim_lossy.webp"),
+    file("images/anim_layered.webp"),
+    file("images/photo_lossy.webp"),
+    file("images/alpha_lossless.webp"),
+];
+
+all_of := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(image.ImageError, image.gif.Animation) {
+    return image.gif.decode_frames(a, bytes) if image.format_of(bytes) == .gif else image.webp.decode_frames(a, bytes);
+};
+
+same := proc(p: *[]image.Rgba, q: *[]image.Rgba) -> bool {
+    return std.mem.bytes_of(p).eq(std.mem.bytes_of(q));
+};
+
+// Whether nothing but `changed` differs.
+only_there := proc(before: image.Image, after: image.Image, changed: image.Area) -> bool {
+    if changed.x + changed.width > after.width or changed.y + changed.height > after.height { return false }
+    width := usize.from(after.width);
+    for y: in 0..usize.from(after.height) {
+        was := before.pixels[y * width..(y + 1) * width];
+        now := after.pixels[y * width..(y + 1) * width];
+        if y < usize.from(changed.y) or y >= usize.from(changed.y + changed.height) {
+            if !same(was, now) { return false }
+            continue;
+        }
+        left := usize.from(changed.x);
+        right := usize.from(changed.x + changed.width);
+        if !same(was[..left], now[..left]) or !same(was[right..], now[right..]) { return false }
+    }
+    return true;
+};
+
+test_the_same_frames := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in ANIMATED {
+        all := all_of(a, bytes).ok orelse return .{ .test = .failed };
+        defer all mut&.drop(a);
+        anim := image.frames(a, bytes).ok orelse return .{ .test = .failed };
+        defer anim mut&.drop();
+        try expect(anim.width == all.width and anim.height == all.height and anim.loops == all.loops);
+        // (all of them twice, then the first two)
+        for most: usize in [all.frames.len, all.frames.len, 2] {
+            for want: in all.frames[..std.math.min(most, all.frames.len)], i: in 0.. {
+                try expect(anim.at == i);
+                got := (anim mut&.next().ok orelse return .{ .test = .failed })? orelse return .{ .test = .failed };
+                try expect(got.delay == want*.delay and got.changed == want*.changed);
+                try expect(same(got.image.pixels, want*.image.pixels));
+                if i > 0 {
+                    try expect(only_there(all.frames[i - 1]*.image, got.image, got.changed));
+                } else {
+                    try expect(got.changed == image.Area{ .width = all.width, .height = all.height });
+                }
+            }
+            if most == all.frames.len {
+                for _ in 0..2 {
+                    end := anim mut&.next().ok orelse return .{ .test = .failed };
+                    try expect(end == null);
+                }
+            }
+            anim mut&.rewind();
+        }
+    }
+    return .ok;
+};
+
+// A file that ends too soon gives the frames before that, as they are (the
+// last one in part), and an error stays.
+test_cut_files := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in ANIMATED {
+        all := all_of(a, bytes).ok orelse return .{ .test = .failed };
+        defer all mut&.drop(a);
+        most: usize = 0;
+        for k: in 0..60 {
+            anim := image.frames(a, bytes[..bytes.len * k / 60]).ok orelse continue;
+            defer anim mut&.drop();
+            n: usize = 0;
+            equal: usize = 0;
+            while true {
+                got := anim mut&.next();
+                if got.err => why: {
+                    try expect(anim mut&.next() == .err and why != .out_of_memory);
+                    break;
+                }
+                f := (got.ok? orelse null)? orelse break;
+                try expect(n < all.frames.len);
+                if same(f.image.pixels, all.frames[n]*.image.pixels) { equal += 1 }
+                n += 1;
+            }
+            try expect(n >= most and equal + 1 >= n);
+            most = n;
+        }
+        try expect(all.frames.len < 2 or most >= all.frames.len - 1);
+    }
+    return .ok;
+};
+
+test_pictures_that_stay := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in [file("images/pal.png"), file("images/photo_420.jpg"), file("images/small.qoi"), file("images/icon.ico")] {
+        pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        anim := image.frames(a, bytes).ok orelse return .{ .test = .failed };
+        defer anim mut&.drop();
+        for _ in 0..2 {
+            f := (anim mut&.next().ok orelse return .{ .test = .failed })? orelse return .{ .test = .failed };
+            try expect(f.delay == 0 and f.changed == image.Area{ .width = pic.width, .height = pic.height });
+            try expect(same(f.image.pixels, pic.pixels));
+            end := anim mut&.next().ok orelse return .{ .test = .failed };
+            try expect(end == null);
+            anim mut&.rewind();
+        }
+    }
+    try expect(image.frames(a, "no picture"&) == .err);
+    return .ok;
+};

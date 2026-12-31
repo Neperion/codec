@@ -5,13 +5,16 @@
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
-gif := import("gif.nox");
+framing := import("frames.nox");
+headers := import("info.nox");
 vp8l := import("vp8l.nox");
 vp8 := import("vp8.nox");
 
 export {
     decode,
     decode_frames,
+    open,
+    Decoder,
     looks_like,
 }
 
@@ -19,8 +22,10 @@ Image := types.Image;
 Rgba := types.Rgba;
 ImageError := types.ImageError;
 Limits := types.Limits;
-Animation := gif.Animation;
-Frame := gif.Frame;
+Animation := framing.Animation;
+Frame := framing.Frame;
+Area := framing.Area;
+CLEAR := framing.CLEAR;
 Allocator := std.mem.Allocator;
 
 le16 := proc(b: *[]u8, at: usize) -> u32 {
@@ -141,170 +146,200 @@ read_alpha := proc(a: Allocator, chunk: *[]u8, image: *mut Image) -> ?ImageError
 
 // The first frame (or the only picture).
 decode := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Image) {
-    anim := try decode_some(a, bytes, 1, limits);
-    image := anim.frames[0]*.image;
-    a.free(anim.frames);
-    return image;
+    d := try open(a, bytes, limits);
+    defer d mut&.drop();
+    return framing.only_first(d mut&);
 };
 
-// Every frame, each the whole canvas as it shows.
+// Every frame, each a picture of its own (one, for a file that isn't an
+// animation).
 decode_frames := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Animation) {
-    return decode_some(a, bytes, usize.max, limits);
+    d := try open(a, bytes, limits);
+    defer d mut&.drop();
+    return framing.collect(a, d mut&, limits);
 };
 
-decode_some := proc(a: Allocator, bytes: *[]u8, most: usize, limits: Limits) -> Result(ImageError, Animation) {
+// A WebP read one frame at a time: `open`. It holds the picture as it shows
+// and, while `next` runs, the frame's part of it.
+Decoder := struct {
+    width: u32,
+    height: u32,
+    loops: u32 = 0,                 // times it plays (0: forever)
+    at: usize = 0,                  // the number of the frame `next` gives next
+    a: Allocator,
+    file: *[]u8,
+    limits: Limits,
+    canvas: Image,                  // the picture as it shows; none before a still one is read
+    animated: bool,
+    place: usize = 12,              // the chunk to read next
+    // the last frame: whether its area is cleared before the next is drawn,
+    // whether it started from nothing, and where it was
+    clear_after: bool = false,
+    last_key: bool = false,
+    last: Area = .{ },
+    problem: ?ImageError = null,
+};
+
+// Opens the WebP `bytes`, which must stay as long as the Decoder does. A
+// still one has one frame.
+//
+//     d := try webp.open(a, bytes);
+//     defer d mut&.drop();
+//     while (try d mut&.next())? => frame: { ... }        // frame.image, frame.delay
+open := proc(a: Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Decoder) {
     if !looks_like(bytes) { return .unknown_format }
     end := usize.from(std.math.min(u64.from(bytes.len), u64.from(le32(bytes, 4)) + 8));
-    file := bytes[0..end];
+    file := bytes[0..std.math.max(end, 12)];
     at: usize = 12;
     first := chunk_at(file, at mut&)? orelse return .truncated;
-    // a simple file: one picture
-    if first.kind.eq("VP8 "&) or first.kind.eq("VP8L"&) {
-        image := try picture(a, null, first, limits);
-        return one_frame(a, image);
-    }
-    if !first.kind.eq("VP8X"&) or first.body.len < 10 {
+    about := try headers.read(.webp, file);
+    if !limits.allow(u64.from(about.width) * u64.from(about.height)) { return .too_large }
+    d := Decoder{ .width = about.width, .height = about.height, .a = a, .file = file, .limits = limits, .canvas = .{ .width = 0, .height = 0, .pixels = std.mem.empty(Rgba) }, .animated = false };
+    if !first.kind.eq("VP8X"&) { return d }
+    if first.body.len < 10 {
         return .{ .corrupt = "a WebP file that starts with something else"& };
     }
-    canvas_w := le24(first.body, 4) + 1;
-    canvas_h := le24(first.body, 7) + 1;
-    if !limits.allow(u64.from(canvas_w) * u64.from(canvas_h)) { return .too_large }
-    animated := first.body[0]* & 2 != 0;
-    loops: u32 = 0;
+    if first.body[0]* & 2 == 0 { return d }
+    d.animated = true;
+    d.canvas = try Image.new(a, about.width, about.height, limits);
+    for p: in d.canvas.pixels { p* = CLEAR }
+    // (how often it plays is said before the first frame)
+    while chunk_at(file, at mut&)? => c: {
+        if c.kind.eq("ANIM"&) and c.body.len >= 6 { d.loops = le16(c.body, 4) }
+        if c.kind.eq("ANMF"&) or c.kind.eq("ANIM"&) { break }
+    }
+    return d;
+};
+
+// Frees what it holds, the last frame's picture too (the file's bytes are
+// the caller's).
+Decoder.drop := proc(this: *mut Self) {
+    this*.canvas mut&.drop(this*.a);
+    this* = undefined;
+};
+
+// Goes back to the first frame: `next` gives it again.
+Decoder.rewind := proc(this: *mut Self) {
+    this*.place = 12;
+    this*.at = 0;
+    this*.clear_after = false;
+    this*.last_key = false;
+    this*.last = .{ };
+    this*.problem = null;
+};
+
+// The next frame, null after the last. Its picture is the Decoder's: it
+// changes with the next call, and isn't to be dropped. A damaged file gives
+// the frames before the damage, then its error.
+Decoder.next := proc(this: *mut Self) -> Result(ImageError, ?Frame) {
+    if this*.problem? => why: { return .{ .err = why } }
+    made := this.moving() if this*.animated else this.still();
+    if made.err => why: { this*.problem = why }
+    return made;
+};
+
+// The one picture of a file that isn't an animation.
+Decoder.still := proc(this: *mut Self) -> Result(ImageError, ?Frame) {
+    if this*.at > 0 { return .{ .ok = null } }
+    coded := try find_picture(this*.file, 12);
+    image := try picture(this*.a, coded.alpha, coded.colours, this*.limits);
+    this*.canvas mut&.drop(this*.a);
+    this*.canvas = image;
+    this*.width = image.width;
+    this*.height = image.height;
+    this*.at = 1;
+    return .{ .ok = .{ .image = image, .delay = 0, .changed = .{ .width = image.width, .height = image.height } } };
+};
+
+// A picture's chunks: its colours, and its opacity if that is apart.
+Coded := struct { alpha: ?*[]u8, colours: Chunk };
+
+// The first picture among the chunks from `start`.
+find_picture := proc(bytes: *[]u8, start: usize) -> Result(ImageError, Coded) {
+    at := start;
     alpha: ?*[]u8 = null;
-    if !animated {
-        while true {
-            c := chunk_at(file, at mut&)? orelse return .{ .corrupt = "a WebP file with no picture"& };
-            if c.kind.eq("ALPH"&) {
-                alpha = c.body;
-            } else if c.kind.eq("VP8 "&) or c.kind.eq("VP8L"&) {
-                image := try picture(a, alpha, c, limits);
-                return one_frame(a, image);
-            }
+    while chunk_at(bytes, at mut&)? => c: {
+        if c.kind.eq("ALPH"&) {
+            alpha = c.body;
+        } else if c.kind.eq("VP8 "&) or c.kind.eq("VP8L"&) {
+            return Coded{ .alpha = alpha, .colours = c };
         }
     }
-    // animated: each ANMF a frame on the canvas, which starts see-through
-    list := std.List(Frame){ };
-    canvas := try Image.new(a, canvas_w, canvas_h, limits);
-    defer canvas mut&.drop(a);
-    for p: in canvas.pixels { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
-    made: u64 = 0;                  // the pixels of the frames so far
-    clear_after := false;
-    last_key := false;
-    last_x: u32 = 0;
-    last_y: u32 = 0;
-    last_w: u32 = 0;
-    last_h: u32 = 0;
-    while list.elems.len < most {
-        c := chunk_at(file, at mut&)? orelse break;
-        if c.kind.eq("ANIM"&) and c.body.len >= 6 {
-            loops = le16(c.body, 4);
-            continue;
-        }
-        if !c.kind.eq("ANMF"&) { continue }
-        if c.body.len < 16 { return frames_failed(a, list mut&, .truncated) }
-        fx := le24(c.body, 0) * 2;
-        fy := le24(c.body, 3) * 2;
-        fw := le24(c.body, 6) + 1;
-        fh := le24(c.body, 9) + 1;
-        duration := le24(c.body, 12);
-        made += u64.from(canvas.pixels.len);
-        if !limits.allow(made) { return frames_failed(a, list mut&, .too_large) }
-        flags := c.body[15]*;
-        blend := flags & 2 == 0;
-        if u64.from(fx) + u64.from(fw) > u64.from(canvas_w) or u64.from(fy) + u64.from(fh) > u64.from(canvas_h) {
-            return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame outside the canvas"& });
-        }
-        // the frame's own chunks
-        inner := c.body[16..];
-        k: usize = 0;
-        frame_alpha: ?*[]u8 = null;
-        coded: ?Chunk = null;
-        while true {
-            d := chunk_at(inner, k mut&)? orelse break;
-            if d.kind.eq("ALPH"&) {
-                frame_alpha = d.body;
-            } else if d.kind.eq("VP8 "&) or d.kind.eq("VP8L"&) {
-                coded = d;
+    return .{ .corrupt = "a WebP file with no picture"& };
+};
+
+// The next ANMF chunk, a frame on the canvas, which starts see-through.
+Decoder.moving := proc(this: *mut Self) -> Result(ImageError, ?Frame) {
+    body: *[]u8 = std.mem.empty(u8);
+    while true {
+        if chunk_at(this*.file, this*.place mut&)? => c: {
+            if c.kind.eq("ANMF"&) {
+                body = c.body;
                 break;
             }
+        } else if this*.at == 0 {
+            return .{ .corrupt = "a WebP animation with no frames"& };
+        } else {
+            return .{ .ok = null };
         }
-        piece_chunk := coded? orelse return frames_failed(a, list mut&, .{ .corrupt = "a WebP frame without its picture"& });
-        piece: Image = undefined;
-        switch picture(a, frame_alpha, piece_chunk, limits) {
-            .ok => decoded: do { piece = decoded }
-            .err => e: do { return frames_failed(a, list mut&, e) }
-        }
-        defer piece mut&.drop(a);
-        // as libwebp's WebPAnimDecoder: a key frame starts from a clear
-        // canvas and isn't blended; otherwise the last frame's area is
-        // cleared if it asked, and see-through pixels are blended with
-        // what is under them (but not where that was just cleared)
-        full := fw == canvas_w and fh == canvas_h;
-        has_alpha := frame_alpha != null or (piece_chunk.kind.eq("VP8L"&) and piece_chunk.body.len > 4 and piece_chunk.body[4]* & 0x10 != 0);
-        first_frame := list.elems.len == 0;
-        last_full := last_w == canvas_w and last_h == canvas_h;
-        key := first_frame or ((!has_alpha or !blend) and full) or (clear_after and (last_full or last_key));
-        if key {
-            if !full {
-                for p: in canvas.pixels { p* = .{ .r = 0, .g = 0, .b = 0, .a = 0 } }
-            }
-        } else if clear_after {
-            for y: in last_y..last_y + last_h {
-                for x: in last_x..last_x + last_w {
-                    canvas.pixels[usize.from(y) * usize.from(canvas_w) + usize.from(x)]* = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-                }
-            }
-        }
-        pw := std.math.min(piece.width, fw);
-        ph := std.math.min(piece.height, fh);
-        for y: in 0..usize.from(ph) {
-            for x: in 0..usize.from(pw) {
-                src := piece.pixels[y * usize.from(piece.width) + x]*;
-                cx := fx + u32.truncate(x);
-                cy := fy + u32.truncate(y);
-                dst := canvas.pixels[usize.from(cy) * usize.from(canvas_w) + usize.from(cx)];
-                cleared := clear_after and cx >= last_x and cx < last_x + last_w and cy >= last_y and cy < last_y + last_h;
-                dst* = over(src, dst*) if blend and !key and !cleared else src;
-            }
-        }
-        frame := Image.new(a, canvas_w, canvas_h, limits).ok orelse return frames_failed(a, list mut&, .out_of_memory);
-        std.mem.copy(frame.pixels, canvas.pixels);
-        if !list mut&.append(a, .{ .image = frame, .delay = f32.from(duration) / 1000.0 }).ok {
-            frame mut&.drop(a);
-            return frames_failed(a, list mut&, .out_of_memory);
-        }
-        clear_after = flags & 1 != 0;
-        last_key = key;
-        last_x = fx;
-        last_y = fy;
-        last_w = fw;
-        last_h = fh;
     }
-    if list.elems.len == 0 {
-        list mut&.drop(a);
-        return .{ .corrupt = "a WebP animation with no frames"& };
+    if body.len < 16 { return .truncated }
+    area := Area{ .x = le24(body, 0) * 2, .y = le24(body, 3) * 2, .width = le24(body, 6) + 1, .height = le24(body, 9) + 1 };
+    duration := le24(body, 12);
+    flags := body[15]*;
+    blend := flags & 2 == 0;
+    if area.x + area.width > this*.width or area.y + area.height > this*.height {
+        return .{ .corrupt = "a WebP frame outside the canvas"& };
     }
-    frames := list mut&.to_owned_slice(a).ok orelse return frames_failed(a, list mut&, .out_of_memory);
-    return Animation{ .width = canvas_w, .height = canvas_h, .frames = frames, .loops = loops };
-};
+    coded := try find_picture(body, 16);
+    piece := try picture(this*.a, coded.alpha, coded.colours, this*.limits);
+    defer piece mut&.drop(this*.a);
 
-one_frame := proc(a: Allocator, image: Image) -> Result(ImageError, Animation) {
-    frames := a.alloc(Frame, 1).ok orelse return lone_failed(a, image);
-    frames[0]* = .{ .image = image, .delay = 0 };
-    return Animation{ .width = image.width, .height = image.height, .frames = frames, .loops = 0 };
-};
-
-lone_failed := proc(a: Allocator, image: Image) -> Result(ImageError, Animation) {
-    i := image;
-    i mut&.drop(a);
-    return .out_of_memory;
-};
-
-frames_failed := proc(a: Allocator, list: *mut std.List(Frame), why: ImageError) -> Result(ImageError, Animation) {
-    for f: in list*.elems { f*.image mut&.drop(a) }
-    list.drop(a);
-    return why;
+    // as libwebp's WebPAnimDecoder: a key frame starts from a clear
+    // canvas and isn't blended; otherwise the last frame's area is
+    // cleared if it asked, and see-through pixels are blended with
+    // what is under them (but not where that was just cleared)
+    whole := Area{ .width = this*.width, .height = this*.height };
+    full := area.width == whole.width and area.height == whole.height;
+    last := this*.last;
+    last_full := last.width == whole.width and last.height == whole.height;
+    data := coded.colours.body;
+    has_alpha := coded.alpha != null or (coded.colours.kind.eq("VP8L"&) and data.len > 4 and data[4]* & 0x10 != 0);
+    key := this*.at == 0 or ((!has_alpha or !blend) and full) or (this*.clear_after and (last_full or this*.last_key));
+    canvas := this*.canvas mut&;
+    changed := area;
+    last_cleared := this*.clear_after;
+    if key {
+        if !full { framing.clear(canvas, whole) }
+        changed = whole;
+    } else if this*.clear_after {
+        framing.clear(canvas, last);
+        changed = area.and_also(last);
+    }
+    opaque := coded.alpha == null and coded.colours.kind.eq("VP8 "&);
+    mix := blend and !key and !opaque;
+    wide := usize.from(std.math.min(piece.width, area.width));
+    for y: in 0..std.math.min(piece.height, area.height) {
+        from := piece.pixels[usize.from(y) * usize.from(piece.width)..][..wide];
+        start := usize.from(area.y + y) * usize.from(this*.width) + usize.from(area.x);
+        to := canvas*.pixels[start..start + wide];
+        if mix {
+            // (the columns that were just cleared)
+            bare := u32.saturating.sub(last.x, area.x);
+            bare_end := bare;
+            if last_cleared and area.y + y >= last.y and area.y + y < last.y + last.height {
+                bare_end = u32.saturating.sub(last.x + last.width, area.x);
+            }
+            for p: in to, s: in from, x: u32 in 0.. { p* = s* if x >= bare and x < bare_end else over(s*, p*) }
+        } else {
+            std.mem.copy(to, from);
+        }
+    }
+    this*.clear_after = flags & 1 != 0;
+    this*.last_key = key;
+    this*.last = area;
+    this*.at += 1;
+    return .{ .ok = .{ .image = canvas*, .delay = f32.from(duration) / 1000.0, .changed = changed } };
 };
 
 // `src` over `dst`, neither premultiplied (libwebp's integer steps, so

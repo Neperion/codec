@@ -116,6 +116,39 @@ test_jpeg_whole := proc() -> Result(Error) {
     ]&);
 };
 
+// A file's frames one at a time, twice: as many again, and the same end.
+test_frames := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        anim := image.frames(a, input, .{ .max_pixels = 1 << 20 }).ok orelse return .ok;
+        defer anim mut&.drop();
+        seen: [2]usize = [0, 0];
+        failed: [2]bool = [false, false];
+        for turn: in 0..2 {
+            // (a WebP of a few bytes may ask for thousands of clear frames)
+            while seen[turn] < 200 {
+                got := anim mut&.next();
+                if got == .err {
+                    failed[turn] = true;
+                    break;
+                }
+                f := (got.ok? orelse null)? orelse break;
+                try std.testing.expect(f.changed.x + f.changed.width <= f.image.width and f.changed.y + f.changed.height <= f.image.height);
+                seen[turn] += 1;
+            }
+            anim mut&.rewind();
+        }
+        return std.testing.expect(seen[0] == seen[1] and failed[0] == failed[1]);
+    }, .{ .name = "frames"&, .seeds = [
+        file("images/anim.gif"),
+        file("images/still.gif"),
+        file("images/anim_lossy.webp"),
+        file("images/anim_lossless.webp"),
+        file("images/anim_layered.webp"),
+        file("images/photo_lossy.webp"),
+    ]&, .max_len = 16384 });
+};
+
 test_gif := proc() -> Result(Error) {
     return damaged("gif"&, image.gif.decode_frames, [
         file("images/still.gif"),

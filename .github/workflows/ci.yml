@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -56,6 +57,7 @@ jobs:
           nox run tests/image_test.nox
           nox run tests/sound_test.nox
           nox test tests/decoders_fuzz.nox
+          nox test tests/frames_test.nox
           nox test tests/memory_test.nox
           nox run -O safe tests/sizes_test.nox
       - name: Tests, optimized

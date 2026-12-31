@@ -52,8 +52,6 @@ pic := try image.decode(a, bytes);
 defer pic mut&.drop(a);
 // pic.width, pic.height, pic.pixels: *mut []image.Rgba (r, g, b, a: what GPUs call RGBA8)
 file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
-anim := try image.gif.decode_frames(a, bytes);   // every frame, whole (.image, .delay in seconds), .loops (0: forever)
-defer anim mut&.drop(a);                    // image.webp.decode_frames the same
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
 sky := try image.hdr.decode_float(a, bytes);      // linear floats, 3 a pixel (image.decode: clipped sRGB)
 small := try image.png.encode(a, pic&, .{ .level = .best });      // .fast, .default, .best
@@ -62,6 +60,22 @@ thumb := try image.thumbnail(a, bytes, 256);      // at most 256 pixels wide and
 fixed := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
 about := try image.info(bytes);             // .width, .height, .format, .orientation: from the first bytes, nothing decoded
 ```
+
+An animation (GIF or WebP) comes a frame at a time, in the memory of one
+picture; a picture that doesn't move is an animation of one frame:
+
+```nox
+anim := try image.frames(a, bytes);         // .width, .height, .loops (0: forever)
+defer anim mut&.drop();
+while (try anim mut&.next())? => frame: {
+    show(frame.image, frame.delay);         // the whole picture, for `delay` seconds
+}
+anim mut&.rewind();                         // the first frame comes next again
+```
+
+`frame.changed` is the part of the picture that may differ from the frame
+before: all that has to go to the GPU again. `image.gif.decode_frames` and
+`image.webp.decode_frames` give every frame at once, each a picture of its own.
 
 A PNG or a JPEG can also be read a few rows at a time, so that a large picture
 never has to be whole in memory. A JPEG can be made smaller while it is read:
@@ -83,6 +97,20 @@ All the memory is taken by `open`: a few rows, but for an interlaced PNG or a
 progressive JPEG, whose rows aren't one after the other in the file. A JPEG's
 rows come as the file has them: `d.orientation` is how its EXIF says to turn
 them (`image.decode` and `image.thumbnail` do).
+
+A PNG is written the same way, so a picture of any size goes from one file to
+another in a few rows' memory:
+
+```nox
+e := try image.png.begin(a, out mut&, d.width, d.height, .rgb);     // `out` is an io.Writer; or .rgba, .grey, .grey_alpha
+defer e mut&.drop();
+while true {
+    n := try d mut&.rows(rows);
+    if n == 0 { break }
+    try e mut&.rows(rows[..n * usize.from(d.width)]);
+}
+try e mut&.finish();
+```
 
 Pictures can be read and written on any number of threads at once, each
 call with an allocator its thread may use.
@@ -106,14 +134,14 @@ call with an allocator its thread may use.
   while it is read, unless it is progressive (up to 8 bytes a pixel more).
 - PNG is read by rows inside too: a 12-megapixel photo in about 0.16 s (-O
   fast; libpng takes 0.27), in the memory of the picture and 0.2 MB more.
-- PNG is written compressed (`image/deflate.nox`: LZ77 with hash chains
-  and lazy matching as zlib's levels 1, 6 and 9, each block stored, with
-  the fixed codes or with its own, whichever is smallest), in the smallest
-  colour layout the pixels allow (a palette for 256 colours or fewer,
-  grey, no opacity channel when all are opaque), each row with the filter
-  libpng's heuristic picks. Within 1 to 4 % of zlib's sizes; a 1080p
-  picture in about 1.4 s at `.default`, 0.3 s at `.fast` (-O fast).
-  `image.deflate.zlib`/`deflate` are there for other uses.
+- PNG is written with Nox's own compressor (`std.compress`), in the
+  smallest colour layout the pixels allow (a palette for 256 colours or
+  fewer, grey, no opacity channel when all are opaque), each row with the
+  filter libpng's heuristic picks. A 12-megapixel photo takes about 1.0 s
+  at `.default` and 0.5 s at `.fast` (-O fast; Pillow with libpng and
+  zlib's level 6 takes 3.9 s for a file that is 9 % larger). `png.begin`
+  writes a few rows at a time to an `io.Writer`, in the memory of two rows
+  and 0.6 MB, however large the picture is.
 - WebP: lossless (every transform, colour cache, codes per tile) and lossy
   (VP8 key frames: both loop filters, segments, all partitions; chroma
   upsampled as libwebp's "fancy" upsampler), opacity beside lossy
@@ -149,7 +177,8 @@ call with an allocator its thread may use.
   fast).
 - GIF: `decode` gives the first frame; `decode_frames` every frame as it
   is seen (disposal, transparency, interlacing, local palettes), with
-  browsers' timing (a delay under 20 ms plays as 100 ms).
+  browsers' timing (a delay under 20 ms plays as 100 ms). A frame of
+  800 x 600 takes about 1.1 ms (-O fast; Pillow 4).
 
 ## Sound
 
@@ -239,7 +268,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox` + `deflate.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `info.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -264,6 +293,8 @@ others.
 - `tests/decoders_fuzz.nox`: damaged files for every decoder of codec.image and
   codec.sound: those one failed on before (`tests/testdata/fuzz/`), and with
   `nox test tests/decoders_fuzz.nox --fuzz=1m --filter flac` a minute of new ones.
+- `tests/frames_test.nox`: animations one frame at a time against all frames
+  at once, cut short, and played again.
 - `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
   for much, and every decoder and encoder with an allocator that runs out.
 - `tests/sizes_test.nox`: files whose sizes are made huge numbers in turn,
@@ -275,6 +306,7 @@ From the repository's root:
 nox run tests/image_test.nox
 nox run tests/sound_test.nox
 nox test tests/decoders_fuzz.nox
+nox test tests/frames_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox
 ```

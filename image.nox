@@ -7,6 +7,7 @@
 //     pic := try image.decode(a, bytes);        // the format from its first bytes
 //     defer pic mut&.drop(a);
 //     pic.pixels[y * pic.width + x]*            // an image.Rgba
+//     anim := try image.frames(a, bytes);       // or each frame in turn, for an animation
 std := import("std.nox");
 using std.prelude;
 types := import("image/types.nox");
@@ -19,9 +20,9 @@ tga_codec := import("image/tga.nox");
 ico_codec := import("image/ico.nox");
 hdr_codec := import("image/hdr.nox");
 webp_codec := import("image/webp.nox");
-deflate_codec := import("image/deflate.nox");
 headers := import("image/info.nox");
 resizing := import("image/resize.nox");
+framing := import("image/frames.nox");
 
 export {
     Image,
@@ -35,6 +36,10 @@ export {
     Info,
     resize,
     thumbnail,
+    frames,
+    Frames,
+    Frame,
+    Area,
     qoi,
     bmp,
     png,
@@ -44,7 +49,6 @@ export {
     ico,
     hdr,
     webp,
-    deflate,
     FloatImage,
 }
 
@@ -62,10 +66,11 @@ tga := tga_codec;
 ico := ico_codec;
 hdr := hdr_codec;
 webp := webp_codec;
-deflate := deflate_codec;
 FloatImage := hdr_codec.FloatImage;
 Info := headers.Info;
 resize := resizing.resize;
+Frame := framing.Frame;
+Area := framing.Area;
 
 // Which format the bytes are in, from their first bytes.
 format_of := proc(bytes: *[]u8) -> ?Format {
@@ -157,4 +162,83 @@ thumbnail := proc(a: std.mem.Allocator, bytes: *[]u8, side: u32, limits: Limits 
         return std.math.max(u32.truncate((u64.from(n) * u64.from(side) + u64.from(longest) / 2) / u64.from(longest)), 1);
     };
     return resize(a, larger&, part(about.width, side, longest), part(about.height, side, longest), limits);
+};
+
+// The frames of a picture that may be an animation, one at a time: `frames`.
+// It takes the memory of one picture (two for some GIFs), however many
+// frames there are.
+Frames := struct {
+    width: u32,
+    height: u32,
+    loops: u32 = 0,                 // times it plays (0: forever)
+    at: usize = 0,                  // the number of the frame `next` gives next
+    of: union { gif: gif_codec.Decoder, webp: webp_codec.Decoder, still: Still },
+};
+
+// A picture that doesn't move.
+Still := struct { image: Image, a: std.mem.Allocator };
+
+// Opens the file `bytes` in any format this library knows, to show its
+// frames; the bytes must stay as long as the Frames do. A picture that
+// doesn't move has one, with a delay of 0.
+//
+//     anim := try image.frames(a, bytes);
+//     defer anim mut&.drop();
+//     while (try anim mut&.next())? => frame: {
+//         show(frame.image, frame.delay);     // the whole picture, for `delay` seconds
+//     }
+//     anim mut&.rewind();                     // to play it again (`loops` says how often)
+frames := proc(a: std.mem.Allocator, bytes: *[]u8, limits: Limits = .{ }) -> Result(ImageError, Frames) {
+    format := format_of(bytes)? orelse return .unknown_format;
+    if format == .gif {
+        d := try gif.open(a, bytes, limits);
+        return Frames{ .width = d.width, .height = d.height, .loops = d.loops, .of = .{ .gif = d } };
+    }
+    if format == .webp {
+        d := try webp.open(a, bytes, limits);
+        return Frames{ .width = d.width, .height = d.height, .loops = d.loops, .of = .{ .webp = d } };
+    }
+    pic := try decode(a, bytes, limits);
+    return Frames{ .width = pic.width, .height = pic.height, .of = .{ .still = .{ .image = pic, .a = a } } };
+};
+
+// Frees what it holds, the last frame's picture too (the file's bytes are
+// the caller's).
+Frames.drop := proc(this: *mut Self) {
+    switch this*.of {
+        .gif mut& => d: do { d.drop() }
+        .webp mut& => d: do { d.drop() }
+        .still mut& => s: do { s*.image mut&.drop(s*.a) }
+    }
+    this* = undefined;
+};
+
+// The next frame, null after the last. Its picture belongs to the Frames: it
+// changes with the next call, and isn't to be dropped. `frame.changed` is the
+// part that may differ from the frame before: all that has to go to the
+// screen or to the GPU again. A damaged file gives the frames before the
+// damage, then its error.
+Frames.next := proc(this: *mut Self) -> Result(ImageError, ?Frame) {
+    made: ?Frame = null;
+    switch this*.of {
+        .gif mut& => d: do { made = try d.next() }
+        .webp mut& => d: do { made = try d.next() }
+        .still mut& => s: do {
+            if this*.at == 0 {
+                made = .{ .image = s*.image, .delay = 0, .changed = .{ .width = this*.width, .height = this*.height } };
+            }
+        }
+    }
+    if made != null { this*.at += 1 }
+    return .{ .ok = made };
+};
+
+// Goes back to the first frame: `next` gives it again.
+Frames.rewind := proc(this: *mut Self) {
+    switch this*.of {
+        .gif mut& => d: do { d.rewind() }
+        .webp mut& => d: do { d.rewind() }
+        .still do { }
+    }
+    this*.at = 0;
 };

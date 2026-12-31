@@ -14,11 +14,19 @@ never does.
 - **PNGs can be read by rows**: `image.png.open`, as `image.jpeg.open`.
   `image.png.decode` is 1.6 to 2 times as fast as it was, in less than half
   the memory.
+- **PNGs can be written by rows**: `image.png.begin` writes to an `io.Writer`.
+  They are written about four times as fast as before with the compressor that
+  Nox's library has now, and `.best` makes files up to a sixth smaller.
+- **Animations one frame at a time**: `image.frames(a, bytes)`, in the memory of
+  one picture, with the part that each frame changes. GIFs are read three times
+  as fast as before, lossy WebPs in a sixth less time.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.
 - **Breaks code:** `encode_with` is gone; `encode` takes the options:
   `image.jpeg.encode(a, pic&, .{ .quality = 75 })`.
+- **Breaks code:** `image.deflate` is gone: `std.compress.zlib.compress(a, bytes)`
+  and `std.compress.flate.compress(a, bytes)` do the same.
 - `image.info` gives the size of any picture, also of one too large to decode.
 - Fixed: a PNG whose data don't fit its size, a GIF or WebP with many small
   frames, and a Vorbis file with huge codebooks could take many gigabytes. An
