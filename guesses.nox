@@ -1,0 +1,310 @@
+// What people look for in codec under other names, from stb_image, Pillow,
+// OpenCV, ffmpeg, libsndfile and Rust's image: what the compiler answers when
+// a name isn't there. Nox's docs/reference/libraries.md tells how it is read.
+guesses := [
+    .{
+        .of = "codec",
+        .words = "Image imread imload load_image stbi_load open_image read_image decode_image picture",
+        .note = "a picture is read by `codec.image.decode(a, bytes)`, of a file's bytes: `bytes := try std.fs.read_file(s, a, \"photo.jpg\"&);`",
+    },
+    .{
+        .of = "codec",
+        .words = "imwrite save_image write_image stbi_write_png encode_image",
+        .note = "a picture is written by `bytes := try codec.image.png.encode(a, pic&);`, then `std.fs.write_file(s, \"out.png\"&, bytes)`",
+    },
+    .{
+        .of = "codec",
+        .words = "png jpeg jpg gif webp bmp tga ico hdr qoi",
+        .note = "the kinds of picture are in `codec.image`: `codec.image.png.encode(a, pic&)`; `codec.image.decode(a, bytes)` finds out by itself which one it is",
+    },
+    .{
+        .of = "codec",
+        .words = "Sound audio Audio load_sound load_wav read_sound sf_open decode_sound decode_audio",
+        .note = "a sound is read by `codec.sound.decode(a, bytes)`, or piece by piece with `codec.sound.open(a, bytes)`",
+    },
+    .{
+        .of = "codec",
+        .words = "wav mp3 ogg vorbis flac opus",
+        .note = "the kinds of sound are in `codec.sound`: `codec.sound.wav.encode(a, clip&, .pcm16)`; `codec.sound.decode(a, bytes)` finds out by itself which one it is",
+    },
+    .{
+        .of = "codec",
+        .words = "decode open load read",
+        .note = "it is `codec.image.decode(a, bytes)` for a picture, `codec.sound.decode(a, bytes)` for a sound",
+    },
+    .{
+        .of = "codec",
+        .words = "encode save write",
+        .note = "it is `codec.image.png.encode(a, pic&)`, `codec.image.jpeg.encode(a, pic&)` or `codec.sound.wav.encode(a, clip&, .pcm16)`",
+    },
+    .{
+        .of = "codec",
+        .words = "video mp4 h264 av1 webm mkv avi hevc h265 ffmpeg",
+        .note = "codec reads pictures and sounds, no video",
+    },
+    .{
+        .of = "codec",
+        .words = "zip gzip zlib deflate compress inflate tar brotli zstd",
+        .note = "files are packed by std: `std.compress` has gzip and zlib, `std.archive` zip and tar",
+    },
+    .{
+        .of = "codec.image",
+        .words = "load open read from_file load_from_file from_bytes load_from_memory imread stbi_load new",
+        .note = "it is `codec.image.decode(a, bytes)`, of a file's bytes: `bytes := try std.fs.read_file(s, a, \"photo.jpg\"&);`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "save write encode to_file imwrite",
+        .note = "each kind has its own: `codec.image.png.encode(a, pic&)`, `codec.image.jpeg.encode(a, pic&)`; the bytes go into a file by `std.fs.write_file(s, path, bytes)`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "guess_format detect_format get_format kind_of",
+        .note = "it is `codec.image.format_of(bytes)`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "dimensions size image_dimensions get_size probe header",
+        .note = "it is `codec.image.info(bytes)`, which reads only the start",
+    },
+    .{
+        .of = "codec.image",
+        .words = "scale rescale downscale upscale",
+        .note = "it is `codec.image.resize(a, pic&, width, height)`; `codec.image.thumbnail(a, bytes, side)` makes a small one straight from the file",
+    },
+    .{
+        .of = "codec.image",
+        .words = "rotate flip crop blur filter draw",
+        .note = "codec has no filters: the pixels are `pic.pixels`, row by row; the library `gpu` has filters over a picture in its docs/everyday.md",
+    },
+    .{
+        .of = "codec.image",
+        .words = "grayscale greyscale gray grey to_gray cvtColor",
+        .note = "grey pixels are read by `codec.image.decode_as(u8, a, bytes)`, and `codec.image.convert(u8, a, pic&)` makes them from a picture",
+    },
+    .{
+        .of = "codec.image",
+        .words = "loadf stbi_loadf load_float decode_float FloatImage load_hdr",
+        .note = "linear light is read by `codec.image.decode_as(codec.image.RgbaFloat, a, bytes)`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "load_16 stbi_load_16 decode16",
+        .note = "pixels of 16 bits are read by `codec.image.decode_as(codec.image.Rgba16, a, bytes)`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "animation load_gif decode_frames iter_frames ImageSequence GifDecoder",
+        .note = "an animation is read a frame at a time: `anim := try codec.image.frames(a, bytes);`, then `(try anim mut&.next())? => frame`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "metadata getexif read_exif orientation gps date_taken",
+        .note = "it is `codec.image.exif(bytes)`, null in a file without any: `.taken`, `.place`, `.model` and more. `codec.image.decode` turns a photo upright by itself",
+    },
+    .{
+        .of = "codec.image",
+        .words = "icc icc_profile color_profile colorspace to_srgb",
+        .note = "pictures come out in sRGB by themselves, whatever the file says; `codec.image.decode_as([4]u8, a, bytes)` gives the numbers of the file",
+    },
+    .{
+        .of = "codec.image",
+        .words = "MAX_IMAGE_PIXELS max_size set_limits",
+        .note = "it is `codec.image.decode(a, bytes, .{ .max_pixels = 4_000_000 })`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "jpg",
+        .note = "it is called `codec.image.jpeg`",
+    },
+    .{
+        .of = "codec.image",
+        .words = "tiff svg avif heic heif psd exr",
+        .note = "codec doesn't read it: it has PNG, JPEG, GIF, WebP, BMP, TGA, ICO, HDR and QOI",
+    },
+    .{
+        .of = "codec.image",
+        .words = "Color Pixel Rgb RgbaImage DynamicImage GrayImage Luma",
+        .note = "a picture is a `codec.image.Image`, its pixels are `codec.image.Rgba`; `codec.image.ImageOf(u8)` is a grey one, `codec.image.ImageOf(codec.image.Rgba16)` one of 16 bits",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "load open decode from_file from_bytes",
+        .note = "it is `codec.image.decode(a, bytes)`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "save encode to_png write_to",
+        .note = "it is `codec.image.png.encode(a, pic&)`, and `std.fs.write_file(s, path, bytes)`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "w size dimensions get_width",
+        .note = "it is `pic.width` and `pic.height`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "data buf buffer bytes raw as_bytes",
+        .note = "the pixels are `pic.pixels`, a slice of `Rgba` row by row; `std.mem.bytes_of(pic.pixels)` has their bytes, for a texture",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "get_pixel pixel getpixel [] pixel_at",
+        .note = "it is `pic&.at(x, y)`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "set_pixel put_pixel putpixel set",
+        .note = "it is `pic.pixels[y * pic.width + x]* = .{ .r = 255, .g = 0, .b = 0, .a = 255 };`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "scale resize rescale thumbnail",
+        .note = "it is `codec.image.resize(a, pic&, width, height)`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "channels components mode format depth",
+        .note = "an `Image` has red, green, blue and alpha, a byte each; `codec.image.decode_as(u16, a, bytes)` reads other kinds of pixels, here grey of 16 bits",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "free close release destroy dispose",
+        .note = "it is `pic mut&.drop(a)`, best right after it is read: `defer pic mut&.drop(a);`",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "to_rgb8 convert to_rgba to_u32",
+        .note = "it is `pic&.to_rgb(out, background)`, 0xRRGGBB a pixel, as a window of media's takes it",
+    },
+    .{
+        .of = "codec.image.ImageOf(codec.image.Rgba)",
+        .words = "to_gray to_luma8 grayscale",
+        .note = "it is `codec.image.convert(u8, a, pic&)`",
+    },
+    .{
+        .of = "codec.image.Frames",
+        .words = "iter next_frame get_frame read_frame",
+        .note = "each frame in turn: `while (try anim mut&.next())? => frame: { ... }`",
+    },
+    .{
+        .of = "codec.image.Frames",
+        .words = "reset restart seek",
+        .note = "it is `anim mut&.rewind()`, back to the first frame",
+    },
+    .{
+        .of = "codec.image.Frames",
+        .words = "fps duration delay",
+        .note = "each frame has its own: `frame.delay`, in seconds",
+    },
+    .{
+        .of = "codec.image.Exif",
+        .words = "date datetime date_time_original timestamp",
+        .note = "it is `.taken`, and `.moment()` of that the moment, if the camera said where it was",
+    },
+    .{
+        .of = "codec.image.Exif",
+        .words = "gps location latitude longitude gps_info",
+        .note = "it is `.place`: `.latitude`, `.longitude`, `.altitude`",
+    },
+    .{
+        .of = "codec.image.Exif",
+        .words = "camera camera_model",
+        .note = "it is `.model`, and `.make` who built it",
+    },
+    .{
+        .of = "codec.image.Exif",
+        .words = "shutter_speed exposure_time",
+        .note = "it is `.exposure`, in seconds",
+    },
+    .{
+        .of = "codec.image.Exif",
+        .words = "aperture",
+        .note = "it is `.f_number`: 1.8 for f/1.8",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "load read from_file load_wav from_bytes new",
+        .note = "it is `codec.sound.decode(a, bytes)`, of a file's bytes: `bytes := try std.fs.read_file(s, a, \"song.mp3\"&);`",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "save write encode",
+        .note = "it is `codec.sound.wav.encode(a, clip&, .pcm16)`",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "ogg",
+        .note = "the two kinds of Ogg file are `codec.sound.vorbis` and `codec.sound.opus`",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "aac m4a wma aiff midi alac",
+        .note = "codec doesn't read it: it has WAV, FLAC, Ogg Vorbis, Opus and MP3",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "stream Decoder decoder streaming open_stream",
+        .note = "it is `reader := try codec.sound.open(a, bytes);`, then `reader mut&.read(out)` gives the next samples",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "play Player playback",
+        .note = "sounds are played by the library `media`, with a `media.Mixer`",
+    },
+    .{
+        .of = "codec.sound",
+        .words = "resample convert mix",
+        .note = "codec gives the samples as they are in the file, `clip.rate` a second; the mixer of `media` plays any rate",
+    },
+    .{
+        .of = "codec.sound.Sound",
+        .words = "sample_rate frequency samplerate freq",
+        .note = "it is `clip.rate`",
+    },
+    .{
+        .of = "codec.sound.Sound",
+        .words = "data buffer pcm",
+        .note = "it is `clip.samples`, from -1 to 1, those of a frame beside each other",
+    },
+    .{
+        .of = "codec.sound.Sound",
+        .words = "duration length len",
+        .note = "it is `clip&.seconds()`, or `clip&.frames()`",
+    },
+    .{
+        .of = "codec.sound.Sound",
+        .words = "free close release destroy",
+        .note = "it is `clip mut&.drop(a)`",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "for iter next read_frames read_samples decode",
+        .note = "the next samples go into a buffer of yours: `n := try song mut&.read(out);`, which is 0 at the end",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "position tell pos",
+        .note = "it is `song.at`, in frames",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "rewind seek_to set_position",
+        .note = "it is `song mut&.seek(frame)`, and 0 is the start",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "sample_rate frequency samplerate",
+        .note = "it is `song.rate`",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "duration length len total_frames",
+        .note = "it is `song.frames`, null if the file does not say; divided by `song.rate` it is in seconds",
+    },
+    .{
+        .of = "codec.sound.Reader",
+        .words = "free close release destroy",
+        .note = "it is `song mut&.drop()`",
+    },
+];
