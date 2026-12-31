@@ -1,0 +1,236 @@
+// WebPs written: every pixel comes back, whatever the picture is like.
+//
+//     nox test tests/webp_test.nox                        (from the library's folder)
+//     nox test tests/webp_test.nox -O safe --fuzz=1m      // a minute of made-up pictures
+std := import("std.nox");
+using std.prelude;
+builtin := import("builtin");
+image := import("../image.nox");
+Allocator := std.mem.Allocator;
+Rgba := image.Rgba;
+Level := std.compress.flate.Level;
+expect := std.testing.expect;
+
+// One of the tests' files.
+file := proc(path: compl str) -> *[]u8 {
+    return builtin.read_file(path)&;
+};
+
+LEVELS: [3]Level = [.fast, .default, .best];
+
+// Whether `pic` comes back from the WebP that it is written as.
+comes_back := proc(pic: *image.Image, level: Level) -> Result(Error) {
+    a := std.testing.allocator;
+    made := image.webp.encode(a, pic, .{ .level = level }).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    try expect(made.len & 1 == 0 and usize.from(u32.read(made[4..8], .little)) == made.len - 8);
+    back := image.webp.decode(a, made).ok orelse return .{ .test = .failed };
+    defer back mut&.drop(a);
+    if back.width == pic*.width and back.height == pic*.height and std.mem.bytes_of(back.pixels).eq(std.mem.bytes_of(pic*.pixels)) { return .ok }
+    println(f"{pic*.width} x {pic*.height} at .{level}: not the same");
+    return .{ .test = .failed };
+};
+
+any := proc(v: u64) -> Rgba {
+    return .{ .r = u8.truncate(v), .g = u8.truncate(v >> 8), .b = u8.truncate(v >> 16), .a = u8.truncate(v >> 24) };
+};
+
+// What the pixels of a made picture are like.
+Look := union { noise:, few: u32, photo:, page:, clear:, one: };
+
+make := proc(a: Allocator, w: u32, h: u32, look: Look, seed: u64) -> Result(image.ImageError, image.Image) {
+    pic := try image.Image.new(a, w, h);
+    r := std.random.Xoshiro256.new(seed);
+    colours: [300]Rgba = undefined;
+    for c: in colours mut& { c* = any(r mut&.next()) }
+    wide := usize.from(w);
+    for p: in pic.pixels, i: in 0.. {
+        x := u32.truncate(i % wide);
+        y := u32.truncate(i / wide);
+        v := u32.truncate(r mut&.next() >> 7);
+        switch look {
+            .noise do { p* = any(u64.from(v)) }
+            .few => n: do { p* = colours[usize.from(v % n)] }
+            .photo do { p* = .{ .r = u8.truncate(x * 3 + y + (v & 3)), .g = u8.truncate(x * 2 + y * 2 + (v >> 2 & 3)), .b = u8.truncate(200 + x + (v >> 4 & 3)), .a = 255 } }
+            .page do { p* = colours[usize.from((x / 7 * 5 + y / 9 * 3) % 7)] if v % 40 != 0 else colours[usize.from(v % 300)] }
+            .clear do { p* = .{ .r = u8.truncate(x), .g = u8.truncate(y), .b = u8.truncate(v), .a = u8.truncate(x * y) } }
+            .one do { p* = colours[0] }
+        }
+    }
+    return pic;
+};
+
+test_every_size := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    LOOKS: [6]Look = [.noise, .{ .few = 3 }, .photo, .page, .clear, .one];
+    for w: u32 in 1..19 {
+        for h: u32 in 1..19 {
+            pic := make(a, w, h, LOOKS[usize.from((w + h * 5) % 6)], u64.from(w * 32 + h)).ok orelse return .{ .test = .failed };
+            defer pic mut&.drop(a);
+            try comes_back(pic&, LEVELS[usize.from((w + h) % 3)]);
+        }
+    }
+    return .ok;
+};
+
+ALL: [5]Look = [.noise, .photo, .page, .clear, .one];
+
+test_looks := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for level: in LEVELS& {
+        for look: in ALL& {
+            pic := make(a, 203, 131, look*, 1).ok orelse return .{ .test = .failed };
+            defer pic mut&.drop(a);
+            try comes_back(pic&, level*);
+        }
+        // around where one kind of palette ends and the next begins
+        for n: u32 in [1, 2, 3, 4, 5, 16, 17, 255, 256, 257] {
+            pic := make(a, 101, 67, .{ .few = n }, u64.from(n)).ok orelse return .{ .test = .failed };
+            defer pic mut&.drop(a);
+            try comes_back(pic&, level*);
+        }
+    }
+    return .ok;
+};
+
+test_files := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    for bytes: in [file("images/photo.png"), file("images/pal.png"), file("images/bw.png"), file("images/alpha.png"), file("images/la.png"), file("images/big_lossless.webp"), file("images/icon.ico")] {
+        pic := image.decode(a, bytes).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        for level: in LEVELS& { try comes_back(pic&, level*) }
+    }
+    // (for `make_images.py --check`)
+    s := std.Stream.blocking();
+    pic := image.decode(a, file("images/alpha.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    made := image.webp.encode(a, pic&).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    try std.fs.write_file(s, "tests/images/out.webp"&, made);
+    try std.fs.write_file(s, "tests/images/out_webp.rgba"&, std.mem.bytes_of(pic.pixels));
+    return .ok;
+};
+
+// Large ones: repeats from as far as they can be, tiles of the larger
+// sides, and the most pixels across.
+test_large := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    SIZES: [4](u32, u32) = [(1500, 1100), (16383, 9), (3, 16383), (700, 2300)];
+    LOOKS: [4]Look = [.photo, .page, .noise, .{ .few = 90 }];
+    for (w:, h:) in SIZES&, look: in LOOKS& {
+        pic := make(a, w, h, look*, 5).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        // (the last rows are the first ones again)
+        n := pic.pixels.len;
+        if h > 20 { std.mem.copy(pic.pixels[n - n / 40..], pic.pixels[..n / 40]) }
+        try comes_back(pic&, .default);
+    }
+    NOT: [4](u32, u32) = [(0, 5), (5, 0), (16384, 1), (1, 16384)];
+    for (w:, h:) in NOT& {
+        room := try a.alloc(Rgba, usize.from(w) * usize.from(h));
+        defer a.free(room);
+        pic := image.Image{ .width = w, .height = h, .pixels = room };
+        switch image.webp.encode(a, pic&) {
+            .ok => made: do {
+                a.free(made);
+                return .{ .test = .failed };
+            }
+            .err => e: do { try expect(e == .unsupported) }
+        }
+    }
+    return .ok;
+};
+
+// Smaller than a PNG, and hardly larger than libwebp's own files.
+test_small := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    FILES: [3]*[]u8 = [file("images/photo_lossless.webp"), file("images/alpha_lossless.webp"), file("images/big_lossless.webp")];
+    for theirs: in FILES& {
+        pic := image.decode(a, theirs*).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        sizes: [3]usize = undefined;
+        for level: in LEVELS&, size: in sizes mut& {
+            made := image.webp.encode(a, pic&, .{ .level = level* }).ok orelse return .{ .test = .failed };
+            size* = made.len;
+            a.free(made);
+        }
+        png := image.png.encode(a, pic&, .{ .level = .best }).ok orelse return .{ .test = .failed };
+        defer a.free(png);
+        println(f"fast {sizes[0]}, default {sizes[1]}, best {sizes[2]}, libwebp {theirs*.len}, png {png.len}");
+        try expect(sizes[2] < png.len);
+        try expect(sizes[1] <= theirs*.len + theirs*.len / 6 + 40);
+    }
+    return .ok;
+};
+
+kept := proc(T: type, a: Allocator, bytes: *[]u8) -> Result(Error) {
+    pic := image.decode_as(T, a, bytes).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    want := image.convert(Rgba, a, pic&).ok orelse return .{ .test = .failed };
+    defer want mut&.drop(a);
+    made := image.webp.encode(a, pic&).ok orelse return .{ .test = .failed };
+    defer a.free(made);
+    back := image.decode(a, made).ok orelse return .{ .test = .failed };
+    defer back mut&.drop(a);
+    return expect(std.mem.bytes_of(back.pixels).eq(std.mem.bytes_of(want.pixels)));
+};
+
+test_kinds := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    try kept(u8, a, file("images/photo16.png"));
+    try kept(u16, a, file("images/photo16.png"));
+    try kept(image.Rgba16, a, file("images/alpha16.png"));
+    try kept(image.RgbaFloat, a, file("images/flat.hdr"));
+    return kept([4]u8, a, file("images/alpha.png"));
+};
+
+// The file says of the photo what it is told to.
+test_exif := proc() -> Result(Error) {
+    a := std.testing.allocator;
+    pic := image.decode(a, file("images/alpha.png")).ok orelse return .{ .test = .failed };
+    defer pic mut&.drop(a);
+    for turn: in 0..2 {
+        if turn == 1 {
+            for p: in pic.pixels { p*.a = 255 }
+        }
+        made := image.webp.encode(a, pic&, .{ .exif = .{ .model = "Nox"&, .iso = 200 } }).ok orelse return .{ .test = .failed };
+        defer a.free(made);
+        about := image.exif(made)? orelse return .{ .test = .failed };
+        try expect(about.model?.eq("Nox"&) and about.iso == 200);
+        size := image.info(made).ok orelse return .{ .test = .failed };
+        try expect(size.width == pic.width and size.height == pic.height and size.format == .webp);
+        back := image.decode(a, made).ok orelse return .{ .test = .failed };
+        defer back mut&.drop(a);
+        try expect(std.mem.bytes_of(back.pixels).eq(std.mem.bytes_of(pic.pixels)));
+    }
+    return .ok;
+};
+
+// Pictures made of what the fuzzer gives: their width, how they are written,
+// how their colours are picked, and the pixels.
+test_made_up := proc() -> Result(Error) {
+    return std.testing.fuzz(proc(input: *[]u8) -> Result(Error) {
+        a := std.testing.allocator;
+        if input.len < 4 { return .ok }
+        w := u32.from(input[0]*) % 90 + 1;
+        way := input[1]*;
+        rest := input[2..];
+        each: usize = 1 if way & 3 != 0 else 4;
+        n := rest.len / each;
+        // (repeats of what is there make it as large as one that a file has)
+        h := std.math.min((u32.truncate(n) * (1 + u32.from(way >> 5)) + w - 1) / w, 200);
+        if h == 0 { return .ok }
+        pic := image.Image.new(a, w, h).ok orelse return .{ .test = .failed };
+        defer pic mut&.drop(a);
+        for p: in pic.pixels, i: in 0.. {
+            b := rest[(i % n) * each..];
+            if each == 4 {
+                p* = .{ .r = b[0]*, .g = b[1]*, .b = b[2]*, .a = b[3]* };
+            } else {
+                v := b[0]*;
+                p* = .{ .r = v, .g = v / 3, .b = u8.truncate(i / n), .a = 255 } if way & 3 == 1 else .{ .r = v & 7, .g = v & 7, .b = 0, .a = 255 };
+            }
+        }
+        return comes_back(pic&, LEVELS[usize.from(way >> 2 & 7) % 3]);
+    }, .{ .name = "webp_writer"&, .max_len = 6000, .seeds = [file("images/small.png"), file("images/alpha.bmp"), file("images/pal.png")]& });
+};

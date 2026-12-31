@@ -18,7 +18,7 @@ defer clip mut&.drop(a);
 | PNG | every colour type and depth, all 16 bits of the deep ones, palettes, tRNS, interlaced | compressed, in the smallest colour layout, 8 or 16 bits |
 | JPEG | baseline and progressive, grey, YCbCr, RGB, CMYK, turned by its EXIF | baseline, any quality |
 | GIF | with its animation | |
-| WebP | lossy, lossless, opacity, animations | |
+| WebP | lossy, lossless, opacity, animations | without loss |
 | Radiance HDR | as light or cut off at white | yes |
 | QOI, BMP, TGA, ICO/CUR | yes | yes |
 | WAV | PCM 8/16/24/32, float | 16-bit or float |
@@ -55,6 +55,7 @@ defer pic mut&.drop(a);
 file := try image.qoi.encode(a, pic&);      // also image.png/bmp/tga.encode, image.ico.encode(a, sizes)
 icon := try image.ico.decode_icon(a, bytes, 32);  // the picture nearest 32 pixels, .hot_x/.hot_y for a pointer
 small := try image.png.encode(a, pic&, .{ .level = .best });      // .fast, .default, .best
+page := try image.webp.encode(a, pic&);     // every pixel as it is, about a quarter smaller than a PNG
 photo := try image.jpeg.encode(a, pic&, .{ .quality = 75, .chroma = .full });   // else 90 and .half
 thumb := try image.thumbnail(a, bytes, 256);      // at most 256 pixels wide and high, in its own shape
 fixed := try image.resize(a, pic&, 160, 90);      // a new picture of exactly that size
@@ -96,7 +97,7 @@ about.exposure                                  // 0.004 seconds; .f_number, .is
 about.place                                     // .latitude and .longitude in degrees, .altitude, .direction
 
 about.place = null;                             // before it is published
-file := try image.jpeg.encode(a, pic&, .{ .exif = about });     // or png
+file := try image.jpeg.encode(a, pic&, .{ .exif = about });     // or png, webp
 ```
 
 A written picture says nothing of the photo unless it is given: no place by
@@ -105,8 +106,8 @@ accident, and no old preview that shows what was cut away.
 `info(bytes).bits` says whether a file has more than 8 bits. Pixels of whole
 numbers are sRGB as the file has them, so changing them to or from light undoes
 the curve or does it again, and 16 bits come back as they were. `resize`,
-`png.encode`, `jpeg.encode`, `hdr.encode` and the readers by rows below take
-any of them; the other writers take `Rgba`.
+`png.encode`, `jpeg.encode`, `webp.encode` (which keeps 8 bits), `hdr.encode` and
+the readers by rows below take any of them; the other writers take `Rgba`.
 
 An animation (GIF or WebP) comes a frame at a time, in the memory of one
 picture; a picture that doesn't move is an animation of one frame:
@@ -199,6 +200,12 @@ call with an allocator its thread may use.
   libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
   1080p photo in about 16 ms, a lossless one in 57 (-O fast; libwebp 14 and
   50). VP8's tables come from libwebp (`image/LICENSE-libwebp`).
+- WebP is written without loss (`webp.encode`): every pixel comes back, the
+  colours of see-through ones too, which libwebp's tools change unless they are
+  told not to. Photos come out as small as libwebp's default makes them, pages,
+  drawings and icons up to a third smaller: 1080p in about 0.65 s (-O fast;
+  libwebp 1.7), or 0.22 at `.fast` for 4 % more, and 12 megapixels in 3.2 s. It
+  takes about 16 bytes a pixel while it works.
 - TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
   not, any corner first; written run-length coded with a TGA 2 footer.
   Opacity is what the file says, 0 all over too; 32-bit files whose
@@ -320,7 +327,7 @@ others.
 - `codec.nox`: both parts under one name.
 - [`docs/design.md`](docs/design.md): why it is made this way, and what shows that it works.
 - `examples/`: `convert.nox` turns a picture into another format or any sound into a WAV file, `loudness.nox` draws how loud a song is.
-- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `colours.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `exif.nox`, `resize.nox`).
+- `image.nox`, `image/`: codec.image (`types.nox`, `pixels.nox`, `colours.nox`, `png.nox`, `jpeg.nox`, `gif.nox`, `webp.nox` + `vp8l.nox` + `vp8l_write.nox` + `vp8.nox` + `vp8_tables.nox`, `qoi.nox`, `bmp.nox`, `tga.nox`, `ico.nox`, `hdr.nox`, `frames.nox`, `info.nox`, `exif.nox`, `resize.nox`).
 - `sound.nox`, `sound/`: codec.sound (`types.nox`, `wav.nox`, `flac.nox`, `ogg.nox`, `vorbis.nox`, `mp3.nox` + `mp3_tables.nox`, `opus.nox` + `opus_range.nox` + `celt.nox` + `celt_tables.nox` + `silk.nox` + `silk_tables.nox`).
 - `tests/image_test.nox`: every format against pictures written by Pillow and
   ImageMagick (JPEGs within 3 levels of Pillow's, GIF and WebP frames and
@@ -357,6 +364,9 @@ others.
   (`tests/make_exif.py`, `--check`).
 - `tests/frames_test.nox`: animations one frame at a time against all frames
   at once, cut short, and played again.
+- `tests/webp_test.nox`: WebPs written and read again: every size up to 18 x 18,
+  palettes of each kind, photos, noise, opacity, the largest sizes, and pictures
+  that the fuzzer makes up; Pillow reads one back (`make_images.py --check`).
 - `tests/memory_test.nox`: the memory that decoding takes, of files made to ask
   for much, and every decoder and encoder with an allocator that runs out.
 - `tests/sizes_test.nox`: files whose sizes are made huge numbers in turn,
@@ -372,6 +382,7 @@ nox test tests/pixels_test.nox
 nox test tests/colours_test.nox
 nox test tests/exif_test.nox
 nox test tests/frames_test.nox
+nox test tests/webp_test.nox
 nox test tests/memory_test.nox
 nox run -O safe tests/sizes_test.nox
 ```

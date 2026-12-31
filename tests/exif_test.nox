@@ -128,9 +128,12 @@ test_written := proc() -> Result(Error) {
         defer a.free(jpeg);
         png := image.png.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
         defer a.free(png);
+        webp := image.webp.encode(a, pic&, .{ .exif = about }).ok orelse return .{ .test = .failed };
+        defer a.free(webp);
+        try expect(same(image.exif(webp)? orelse return .{ .test = .failed }, about));
         try expect(same(image.exif(jpeg)? orelse return .{ .test = .failed }, about));
         try expect(same(image.exif(png)? orelse return .{ .test = .failed }, about));
-        for bytes: in [jpeg, png] {
+        for bytes: in [jpeg, png, webp] {
             back := image.decode(a, bytes).ok orelse return .{ .test = .failed };
             defer back mut&.drop(a);
             try expect(back.width == 24 and back.height == 16);
@@ -139,6 +142,7 @@ test_written := proc() -> Result(Error) {
             // (for `make_exif.py --check`)
             try std.fs.write_file(s, "tests/images/out_exif.jpg"&, jpeg);
             try std.fs.write_file(s, "tests/images/out_exif.png"&, png);
+            try std.fs.write_file(s, "tests/images/out_exif.webp"&, webp);
         }
         // then without the place, and with little
         about = .{ .taken = ABOUT.taken, .orientation = 1 };

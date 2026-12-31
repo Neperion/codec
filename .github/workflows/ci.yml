@@ -61,6 +61,7 @@ jobs:
           nox test tests/colours_test.nox
           nox test tests/exif_test.nox
           nox test tests/frames_test.nox
+          nox test tests/webp_test.nox
           nox test tests/memory_test.nox
           nox run -O safe tests/sizes_test.nox
       - name: Tests, optimized

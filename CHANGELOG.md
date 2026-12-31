@@ -6,6 +6,10 @@ never does.
 
 ## Unreleased
 
+- **WebPs are written without loss**: `image.webp.encode(a, pic&)`. Every pixel
+  comes back as it was. Photos come out as small as libwebp's default makes
+  them, pages and icons up to a third smaller, in half its time; `.level` and
+  `.exif` are as a PNG's.
 - **A name from another library gets codec's own**: `imread`, `stbi_loadf`,
   `get_pixel` or `sample_rate` is an error that says what the thing is called
   here. The list is `guesses.nox`.

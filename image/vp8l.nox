@@ -11,6 +11,11 @@ export {
     Bits,
     decode_argb,
     decode_stream,
+    Transform,
+    undo,
+    predict,
+    DISTANCE_MAP,
+    CODE_LENGTH_ORDER,
 }
 
 ImageError := types.ImageError;

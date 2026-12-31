@@ -11,6 +11,11 @@ if sys.argv[1:] == ["--check"]:
         got = Image.open(os.path.join(here, f"out.{kind}")).convert("RGBA").tobytes()
         print(f"out.{kind}:", "ok" if got == want else "DIFFERS")
         bad += got != want
+    # WebP without loss, which tests/webp_test.nox wrote
+    got = Image.open(os.path.join(here, "out.webp")).convert("RGBA").tobytes()
+    ok = got == open(os.path.join(here, "out_webp.rgba"), "rb").read()
+    print("out.webp:", "ok" if ok else "DIFFERS")
+    bad += not ok
     # JPEG: Pillow reads the pixels codec.image itself reads (3 levels off
     # at most), in the colour layouts asked for
     from PIL import ImageChops

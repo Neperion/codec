@@ -146,7 +146,7 @@ test_writing_runs_out := proc() -> Result(Error) {
     defer clip mut&.drop(a);
     sky := image.decode_as(image.RgbaFloat, a, file("images/flat.hdr")).ok orelse return .{ .test = .failed };
     defer sky mut&.drop(a);
-    for format: usize in 0..8 {
+    for format: usize in 0..9 {
         n = 0;
         while true {
             few := std.heap.FailingAllocator.new(a, n);
@@ -160,6 +160,7 @@ test_writing_runs_out := proc() -> Result(Error) {
                 4 do { made = image.tga.encode(f, pic&) }
                 5 do { made = image.ico.encode_cursor(f, pic&, 1, 2) }
                 6 do { made = image.hdr.encode(f, sky&) }
+                7 do { made = image.webp.encode(f, pic&, .{ .exif = .{ .iso = 100 } }) }
                 else {
                     switch sound.wav.encode(f, clip&, .pcm16) {
                         .ok => bytes: do { made = bytes }

@@ -1,14 +1,17 @@
 // WebP: lossy (VP8, vp8.nox) and lossless (VP8L, vp8l.nox) pictures,
 // opacity beside lossy ones (ALPH: plain or lossless, with its filters),
 // and animations (ANIM/ANMF: frames placed on the canvas, blended or not,
-// cleared after or not). Frames come whole, as gif.nox gives them.
+// cleared after or not). Frames come whole, as gif.nox gives them. Written
+// without loss (vp8l_write.nox).
 std := import("std.nox");
 using std.prelude;
 types := import("types.nox");
 framing := import("frames.nox");
 headers := import("info.nox");
 vp8l := import("vp8l.nox");
+vp8l_write := import("vp8l_write.nox");
 vp8 := import("vp8.nox");
+exif := import("exif.nox");
 kinds := import("pixels.nox");
 colouring := import("colours.nox");
 
@@ -18,6 +21,8 @@ export {
     decode_frames,
     open,
     Decoder,
+    encode,
+    Options,
     looks_like,
 }
 
@@ -401,4 +406,75 @@ over := proc(src: Rgba, dst: Rgba) -> Rgba {
         return u8.truncate(((u32.from(s) * sa + u32.from(d) * df) * scale) >> 24);
     };
     return .{ .r = mix(src.r, dst.r, sa, dst_factor, scale), .g = mix(src.g, dst.g, sa, dst_factor, scale), .b = mix(src.b, dst.b, sa, dst_factor, scale), .a = u8.truncate(blend_a) };
+};
+
+// ---------------------------------------------------------------- writing
+
+// How a WebP is written: how hard it looks for what makes the file small
+// (as a PNG's), and what the file says of the photo (`image.exif`; not its
+// orientation, as the picture is upright).
+Options := struct { level: std.compress.flate.Level = .default, exif: ?exif.Exif = null };
+
+// The most pixels across that the format has room for.
+MOST := 16383;
+
+put32 := proc(b: *mut []u8, at: usize, v: usize) {
+    u32.truncate(v).write(b[at..at + 4], .little);
+};
+
+with T: type {
+    // The picture as a WebP without loss, allocated with `a`: every pixel
+    // comes back as it is (in 8 bits), the colours of see-through ones too.
+    // About a quarter smaller than a PNG.
+    encode := proc(a: Allocator, image: *ImageOf(T), options: Options = .{ }) -> Result(ImageError, *mut []u8) {
+        w := image*.width;
+        h := image*.height;
+        if w == 0 or h == 0 or w > MOST or h > MOST {
+            return .{ .unsupported = "WebP pictures are 1 to 16383 pixels across"& };
+        }
+        about: *mut []u8 = std.mem.empty(u8);
+        defer a.free(about);
+        if options.exif? => given: { about = exif.pack(a, given&).ok orelse return .out_of_memory }
+        argb := a.alloc(u32, image*.pixels.len).ok orelse return .out_of_memory;
+        defer a.free(argb);
+        opaque := true;
+        for v: in argb, p: in image*.pixels {
+            c := kinds.to(Rgba, p*);
+            opaque = opaque and c.a == 255;
+            v* = u32.from(c.a) << 24 | u32.from(c.r) << 16 | u32.from(c.g) << 8 | u32.from(c.b);
+        }
+        out := vp8l_write.Sink{ .a = a };
+        defer out mut&.drop();
+        if write(out mut&, argb, w, h, opaque, about, options.level) == .err { return .out_of_memory }
+        return out.out mut&.to_owned_slice(a).ok orelse return .out_of_memory;
+    };
+}
+
+// The whole file. One with EXIF data says first what is in it (VP8X).
+write := proc(out: *mut vp8l_write.Sink, argb: *mut []u32, w: u32, h: u32, opaque: bool, about: *[]u8, level: vp8l_write.Level) -> Result(std.mem.AllocError) {
+    a := out*.a;
+    file := out*.out mut&;
+    try file.extend(a, "RIFF\0\0\0\0WEBP"&);
+    if about.len > 0 {
+        try file.extend(a, "VP8X\x0a\0\0\0"&);
+        about_it: [10]u8 = [0].repeat(10);
+        about_it[0] = 8 | (0 if opaque else 16);
+        (w - 1 | (h - 1) << 24).write(about_it mut&[4..8], .little);
+        u16.truncate((h - 1) >> 8).write(about_it mut&[8..10], .little);
+        try file.extend(a, about_it&);
+    }
+    try file.extend(a, "VP8L\0\0\0\0"&);
+    start := file*.elems.len;
+    try vp8l_write.encode(a, out, argb, usize.from(w), usize.from(h), opaque, level);
+    size := file*.elems.len - start;
+    put32(file*.elems, start - 4, size);
+    if size & 1 != 0 { try file.append(a, 0) }
+    if about.len > 0 {
+        try file.extend(a, "EXIF\0\0\0\0"&);
+        put32(file*.elems, file*.elems.len - 4, about.len);
+        try file.extend(a, about);
+        if about.len & 1 != 0 { try file.append(a, 0) }
+    }
+    put32(file*.elems, 4, file*.elems.len - 8);
+    return .ok;
 };

@@ -16,7 +16,7 @@ if sys.argv[1:] == ["--check"]:
         if not ok:
             print(what, "is", got, "not", want)
             bad += 1
-    for name in ["out_exif.jpg", "out_exif.png"]:
+    for name in ["out_exif.jpg", "out_exif.png", "out_exif.webp"]:
         path = os.path.join(here, name)
         exif = Image.open(path).getexif()
         camera, place = exif.get_ifd(ExifTags.IFD.Exif), exif.get_ifd(ExifTags.IFD.GPSInfo)
@@ -34,10 +34,11 @@ if sys.argv[1:] == ["--check"]:
         d, m, s = map(float, place[2])
         assert abs(d + m / 60 + s / 3600 - 33.856784) < 1e-8
         same("altitude", (place[5], float(place[6])), (b"\x01", 12.5))
-        with open(path, "rb") as f: tags = exifread.process_file(f, details=False)
-        same("exifread's lens", str(tags["EXIF LensModel"]), "50 mm")
-        same("exifread's date", str(tags["EXIF DateTimeOriginal"]), "2026:12:31 17:05:09")
-        assert not [t for t in tags if "Thumbnail" in t], tags
+        if not name.endswith(".webp"):      # (where exifread wants a JPEG's "Exif" before the data)
+            with open(path, "rb") as f: tags = exifread.process_file(f, details=False)
+            same("exifread's lens", str(tags["EXIF LensModel"]), "50 mm")
+            same("exifread's date", str(tags["EXIF DateTimeOriginal"]), "2026:12:31 17:05:09")
+            assert not [t for t in tags if "Thumbnail" in t], tags
         print(name + ":", "DIFFERS" if bad else "ok")
     sys.exit(bad)
 
