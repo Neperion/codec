@@ -68,6 +68,15 @@ only `encode` can look at every pixel first. *Shown by* `tests/memory_test.nox`:
 the same file however many rows come at a time, and the same memory for one row
 as for two thousand.
 
+**Without loss means every pixel.** `image.webp.encode` keeps the colours of
+see-through pixels too. Other writers put black there, since nobody sees them and
+the file gets smaller, until a game makes a texture smaller and its leaves get dark
+edges. Which of WebP's ways suits a picture is found by looking at it (a palette,
+predictors, or neither), not by a preset that the program has to pick, and each
+level is judged by the size of real photos, pages and icons beside libwebp's.
+*Shown by* `tests/webp_test.nox`: every size up to 18 x 18, and pictures that a
+fuzzer makes up.
+
 **An animation is one picture that changes.** `image.frames` gives each frame
 as the whole picture to show, so nobody has to know how GIF and WebP clear and
 blend, which is where players differ from browsers. The frames share one

@@ -1,7 +1,7 @@
 // codec.image: pictures read from and written to files, in Nox: PNG, JPEG,
-// QOI, BMP, TGA, ICO/CUR and Radiance HDR (read and written), GIF and WebP
-// (read, with their animations); and pictures resized. Usable without the
-// rest of codec.
+// WebP, QOI, BMP, TGA, ICO/CUR and Radiance HDR (read and written), GIF
+// (read), GIF's and WebP's animations (read); and pictures resized. Usable
+// without the rest of codec.
 //
 //     image := import("codec/image.nox");
 //     pic := try image.decode(a, bytes);        // the format from its first bytes

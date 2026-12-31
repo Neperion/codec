@@ -6,7 +6,7 @@
 //     nox run examples/convert.nox -- song.mp3 song.wav
 //
 // What a camera wrote beside a photo (when, with what and where it was
-// taken) goes into JPEGs and PNGs too.
+// taken) goes into JPEGs, PNGs and WebPs too.
 std := import("std.nox");
 using std.prelude;
 codec := import("../codec.nox");
@@ -73,10 +73,11 @@ deep := proc(a: std.mem.Allocator, bytes: *[]u8) -> Result(image.ImageError, *mu
 encode := proc(a: std.mem.Allocator, pic: *image.Image, name: *[]u8, about: ?image.Exif) -> Result(image.ImageError, *mut []u8) {
     if name.ends_with(".png"&) { return image.png.encode(a, pic, .{ .exif = about }) }
     if name.ends_with(".jpg"&) or name.ends_with(".jpeg"&) { return image.jpeg.encode(a, pic, .{ .exif = about }) }
+    if name.ends_with(".webp"&) { return image.webp.encode(a, pic, .{ .exif = about }) }
     if name.ends_with(".qoi"&) { return image.qoi.encode(a, pic) }
     if name.ends_with(".bmp"&) { return image.bmp.encode(a, pic) }
     if name.ends_with(".tga"&) { return image.tga.encode(a, pic) }
-    return .{ .unsupported = "this writes .png, .jpg, .qoi, .bmp, .tga and .wav files"& };
+    return .{ .unsupported = "this writes .png, .jpg, .webp, .qoi, .bmp, .tga and .wav files"& };
 };
 
 problem := proc(name: *[]u8, why: *str) -> i32 {

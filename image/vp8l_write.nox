@@ -1,0 +1,1763 @@
+// VP8L written: WebP's lossless coding (RFC 9649 section 3; vp8l.nox reads
+// it). A picture goes through what makes its numbers small and alike
+// (a palette, or each pixel told apart from what its neighbours lead to,
+// with green taken out of red and blue), then through repeats and a cache of
+// recent colours, and into Huffman codes, a set of them for the parts of the
+// picture that look alike.
+std := import("std.nox");
+using std.prelude;
+vp8l := import("vp8l.nox");
+
+export {
+    Level,
+    Sink,
+    encode,
+    encode_stream,
+}
+
+Allocator := std.mem.Allocator;
+AllocError := std.mem.AllocError;
+
+// How hard it looks for what makes the file small, as a PNG's.
+Level := std.compress.flate.Level;
+
+// What each level does.
+Effort := struct {
+    side: u32,                  // log2 of a predictor's tile at least
+    tiles: usize,               // and how many of them there are at most
+    depth: u32,                 // how many earlier places are looked at for a repeat
+    nice: u32,                  // a repeat of so many pixels is taken as it is
+    ways: u32,                  // how often the way through the picture is looked for
+    groups: usize,              // sets of codes at most
+    turns: u32,                 // how often the tiles change sets
+    predictors: u32,            // those that are tried, a bit for each
+    search: bool,               // tints are looked for, not only worked out
+};
+
+effort_of := proc(level: Level) -> Effort {
+    switch level {
+        .fast do { return .{ .side = 4, .tiles = 1 << 14, .depth = 4, .nice = 32, .ways = 1, .groups = 16, .turns = 1, .predictors = 0b01100010100110, .search = false } }
+        .default do { return .{ .side = 3, .tiles = 1 << 16, .depth = 24, .nice = 128, .ways = 2, .groups = 64, .turns = 3, .predictors = 0x3fff, .search = true } }
+        .best do { return .{ .side = 3, .tiles = 1 << 18, .depth = 200, .nice = 1024, .ways = 3, .groups = 125, .turns = 4, .predictors = 0x3fff, .search = true } }
+    }
+};
+
+// ---------------------------------------------------------------- bits out
+
+// Bits written to memory after what `out` has, the first one lowest.
+Sink := struct {
+    a: Allocator,
+    out: std.List(u8) = .{ },
+    acc: u64 = 0,
+    count: u32 = 0,
+};
+
+Sink.drop := proc(this: *mut Self) {
+    this*.out mut&.drop(this*.a);
+};
+
+// The low `n` bits of `value`, 32 at most, whose others are 0.
+Sink.put := proc(this: *mut Self, value: u32, n: u32) -> Result(AllocError) {
+    this*.acc |= u64.from(value) << u64.from(this*.count);
+    this*.count += n;
+    if this*.count >= 32 {
+        word: [4]u8 = undefined;
+        u32.truncate(this*.acc).write(word mut&, .little);
+        try this*.out mut&.extend(this*.a, word&[..]);
+        this*.acc >>= 32;
+        this*.count -= 32;
+    }
+    return .ok;
+};
+
+// The last bits, up to a whole byte.
+Sink.finish := proc(this: *mut Self) -> Result(AllocError) {
+    while this*.count > 0 {
+        try this*.out mut&.append(this*.a, u8.truncate(this*.acc));
+        this*.acc >>= 8;
+        this*.count -= std.math.min(this*.count, 8);
+    }
+    return .ok;
+};
+
+// ---------------------------------------------------------------- how many of each
+
+LENGTHS := 24;                  // codes for how long a repeat is
+FARS := 40;                     // codes for how far back
+CACHE_MOST := 10;               // log2 of the largest cache of colours that is tried
+
+// How often each symbol comes: green, the lengths and the cache's places;
+// then red, blue, opacity, and how far back.
+Parts := struct { greens: usize };
+
+Parts.with_cache := proc(cache_bits: u32) -> Self {
+    return .{ .greens = 256 + LENGTHS + (usize.from(1) << usize.from(cache_bits) if cache_bits > 0 else 0) };
+};
+
+// Where part `k` begins, of the five that follow each other, and at 5 the end.
+Parts.start := proc(self: Self, k: usize) -> usize {
+    return 0 if k == 0 else self.greens + (k - 1) * 256 if k < 5 else self.greens + 3 * 256 + FARS;
+};
+
+// The symbol of a length or distance `v` from 1 on, and how many bits follow it.
+prefix := proc.inline(v: u32) -> (u32, u32) {
+    if v <= 2 { return (v - 1, 0) }
+    x := v - 1;
+    top := 31 - std.math.clz(x);
+    second := (x >> (top - 1)) & 1;
+    return (2 * top + second, top - 1);
+};
+
+// The symbol alone.
+code_of := proc.inline(v: u32) -> usize {
+    (code:, _) = prefix(v);
+    return usize.from(code);
+};
+
+V := Vec(4, f32);
+
+// The base 2 logarithm of each, to 4 digits, and -127 of 0.
+log2 := proc.inline(x: V) -> V {
+    bits := Vec(4, i32).bitcast(x);
+    whole := V.from((bits >> 23) - 127);
+    m := V.bitcast(bits & 0x7fffff | 0x3f800000);
+    return whole + (m - 1.0) * (1.0 + (2.0 - m) * (0.76399306 + m * (-0.40632093 + m * 0.08231221)));
+};
+
+log2_of := proc(x: f32) -> f32 {
+    return log2(V.splat(x))[0];
+};
+
+// What the codes of these symbols take in the file, and the symbols
+// themselves, in bits; `other` is counted with them.
+HEAD: f32 = 65.0;
+EACH: f32 = 1.6;                // for a symbol that comes at all
+EDGE: f32 = 2.8;                // for one beside another that does not
+
+part_bits := proc(x: *[]u32, other: ?*[]u32) -> f32 {
+    sum := V.splat(0.0);
+    total := V.splat(0.0);
+    some := Vec(4, i32).splat(0);
+    edges := Vec(4, i32).splat(0);
+    i: usize = 0;
+    before: i32 = 0;
+    while i + 4 <= x.len {
+        n := Vec(4, i32).bitcast(Vec(4, u32).from(x[i..i + 4]));
+        if other? => y: { n += Vec(4, i32).bitcast(Vec(4, u32).from(y[i..i + 4])) }
+        f := V.from(n);
+        total += f;
+        sum += f * log2(f);
+        there := (n > 0).select(Vec(4, i32).splat(1), Vec(4, i32).splat(0));
+        some += there;
+        beside := there.shuffle([0, 0, 1, 2]);
+        beside[0] = before;
+        edges += there ^ beside;
+        before = there[3];
+        i += 4;
+    }
+    count := some.sum();
+    if count <= 1 { return 4.0 if count == 0 else 12.0 }
+    t := total.sum();
+    return t * log2_of(t) - sum.sum() + HEAD + EACH * f32.from(count) + EDGE * f32.from(edges.sum());
+};
+
+// The same for all the parts of a set.
+set_bits := proc(p: Parts, x: *[]u32, other: ?*[]u32 = null) -> f32 {
+    out: f32 = 0.0;
+    for k: in 0..5 {
+        at := p.start(k);
+        end := p.start(k + 1);
+        y: ?*[]u32 = null;
+        if other? => o: { y = o[at..end] }
+        out += part_bits(x[at..end], y);
+    }
+    return out;
+};
+
+// ---------------------------------------------------------------- transforms
+
+P := Vec(4, u32);
+I := Vec(8, i16);
+
+// Four pixels, their blue and red beside each other and their green and
+// opacity, 16 bits each.
+Four := struct { low: I, high: I };
+
+four := proc.inline(p: P) -> Four {
+    return .{ .low = I.bitcast(p & 0x00ff00ff), .high = I.bitcast((p >> 8) & 0x00ff00ff) };
+};
+
+// Four pixels again.
+whole := proc.inline(f: Four) -> P {
+    return P.bitcast(f.low) | P.bitcast(f.high) << 8;
+};
+
+at4 := proc.inline(pixels: *[]u32, i: usize) -> P { return P.from(pixels[i..i + 4]) };
+
+mean := proc.inline(a: I, b: I) -> I { return (a + b) >> 1 };
+
+byte_of := proc.inline(v: I) -> I {
+    return std.math.vec.min(std.math.vec.max(v, I.splat(0)), I.splat(255));
+};
+
+// Half the way further from `c` to `a`.
+beyond := proc.inline(a: I, c: I) -> I {
+    d := a - c;
+    return byte_of(a + ((d - (d >> 15)) >> 1));
+};
+
+// What predictor `mode` makes of the neighbours, as vp8l.nox's `predict`.
+predict4 := proc.inline(mode: compl u32, left: P, top: P, right: P, corner: P) -> P {
+    if mode == 0 {
+        return P.splat(0xff000000);
+    } else if mode == 1 {
+        return left;
+    } else if mode == 2 {
+        return top;
+    } else if mode == 3 {
+        return right;
+    } else if mode == 4 {
+        return corner;
+    } else {
+        l := four(left);
+        t := four(top);
+        r := four(right);
+        c := four(corner);
+        if mode == 11 {
+            using std.math.vec;
+            low := abs(l.low - c.low) - abs(t.low - c.low);
+            high := abs(l.high - c.high) - abs(t.high - c.high);
+            both := Vec(4, i32).bitcast(low + high);
+            d := (both << 16 >> 16) + (both >> 16);
+            return (d <= 0).select(top, left);
+        } else if mode == 5 {
+            return whole(.{ .low = mean(mean(l.low, r.low), t.low), .high = mean(mean(l.high, r.high), t.high) });
+        } else if mode == 6 {
+            return whole(.{ .low = mean(l.low, c.low), .high = mean(l.high, c.high) });
+        } else if mode == 7 {
+            return whole(.{ .low = mean(l.low, t.low), .high = mean(l.high, t.high) });
+        } else if mode == 8 {
+            return whole(.{ .low = mean(c.low, t.low), .high = mean(c.high, t.high) });
+        } else if mode == 9 {
+            return whole(.{ .low = mean(t.low, r.low), .high = mean(t.high, r.high) });
+        } else if mode == 10 {
+            return whole(.{ .low = mean(mean(l.low, c.low), mean(t.low, r.low)), .high = mean(mean(l.high, c.high), mean(t.high, r.high)) });
+        } else if mode == 12 {
+            return whole(.{ .low = byte_of(l.low + t.low - c.low), .high = byte_of(l.high + t.high - c.high) });
+        } else {
+            return whole(.{ .low = beyond(mean(l.low, t.low), c.low), .high = beyond(mean(l.high, t.high), c.high) });
+        }
+    }
+};
+
+// The predictors, by their numbers in the file (`predict4`): for loops over
+// them that make code of its own for each.
+Predictor := union {
+    black:,
+    left:,
+    top:,
+    right:,
+    corner:,
+    left_right_top:,
+    left_corner:,
+    left_top:,
+    corner_top:,
+    top_right:,
+    all_four:,
+    nearer:,
+    plane:,
+    half_plane:,
+};
+
+take_apart := proc.inline(a: P, b: P) -> P {
+    // (bit 8 of each half is there to borrow from)
+    low := ((a & 0x00ff00ff) | 0x01000100) - (b & 0x00ff00ff);
+    high := (((a >> 8) & 0x00ff00ff) | 0x01000100) - ((b >> 8) & 0x00ff00ff);
+    return (low & 0x00ff00ff) | (high & 0x00ff00ff) << 8;
+};
+
+apart := proc(a: u32, b: u32) -> u32 {
+    return take_apart(P.splat(a), P.splat(b))[0];
+};
+
+// `n` pixels from `i` on, less what predictor `mode` makes of each.
+differences := proc(mode: compl u32, pixels: *[]u32, i: usize, w: usize, n: usize, out: *mut []u32) {
+    x: usize = 0;
+    while x + 4 <= n {
+        p := predict4(mode, at4(pixels, i + x - 1), at4(pixels, i + x - w), at4(pixels, i + x - w + 1), at4(pixels, i + x - w - 1));
+        take_apart(at4(pixels, i + x), p).store(out[i + x..i + x + 4]);
+        x += 4;
+    }
+    while x < n {
+        p := vp8l.predict(mode, pixels[i + x - 1]*, pixels[i + x - w]*, pixels[i + x - w + 1]*, pixels[i + x - w - 1]*);
+        out[i + x]* = apart(pixels[i + x]*, p);
+        x += 1;
+    }
+};
+
+tiles := proc(size: usize, side: u32) -> usize {
+    return (size + (usize.from(1) << usize.from(side)) - 1) >> usize.from(side);
+};
+
+// What the four pixels at `i` differ by from what predictor `mode` makes of
+// their neighbours.
+differ4 := proc.inline(mode: compl u32, pixels: *[]u32, i: usize, w: usize) -> P {
+    return take_apart(at4(pixels, i), predict4(mode, at4(pixels, i - 1), at4(pixels, i - w), at4(pixels, i - w + 1), at4(pixels, i - w - 1)));
+};
+
+// How many bits each number takes, blue, green, red and opacity, by how often
+// it has come in the picture so far.
+Learnt := struct { seen: [4][256]f32, bits: [4][256]f32 };
+
+Learnt.start := proc(this: *mut Self) {
+    // before the first ones: small numbers are likelier than large ones
+    for v: in 0..256 {
+        d := f32.from(std.math.min(v, 256 - v)) + 1.0;
+        for k: in 0..4 { this*.seen[k][v] = 400.0 / (d * d) }
+    }
+};
+
+Learnt.learn := proc(this: *mut Self) {
+    for k: in 0..4 {
+        total: f32 = 0.0;
+        for n: in this*.seen[k]& { total += n* }
+        for n: in this*.seen[k]&, b: in this*.bits[k] mut& { b* = log2_of(total / n*) }
+    }
+};
+
+Learnt.add := proc.inline(this: *mut Self, p: P) {
+    v := ([16]u8).bitcast(p);
+    for k: in 0..16 { this*.seen[k & 3][usize.from(v[k])] += 1.0 }
+};
+
+Learnt.sum := proc.inline(this: *Self, p: P) -> f32 {
+    v := ([16]u8).bitcast(p);
+    sum: f32 = 0.0;
+    for k: in 0..4 { sum += this*.bits[0][usize.from(v[4 * k])] + this*.bits[1][usize.from(v[4 * k + 1])] + this*.bits[2][usize.from(v[4 * k + 2])] + this*.bits[3][usize.from(v[4 * k + 3])] }
+    return sum;
+};
+
+// What four pixels take that are the same as the four before.
+AGAIN: f32 = 0.5;
+
+// The part of a tile that a predictor is chosen by: a multiple of 4 pixels
+// across, and not the picture's first row and column.
+Part := struct { pixels: *[]u32, w: usize, x0: usize, x1: usize, y0: usize, y1: usize };
+
+// How many bits it takes with predictor `mode`, or more than `least` if
+// that isn't less. (What is the same again and again will be a repeat: a
+// steady slope of colours is as good as one colour then.)
+Part.bits := proc(self: Self, mode: compl u32, learnt: *Learnt, least: f32) -> f32 {
+    sum: f32 = 0.0;
+    before := P.splat(u32.max);
+    for y: in self.y0..self.y1 {
+        i := y * self.w + self.x0;
+        while i < y * self.w + self.x1 {
+            d := differ4(mode, self.pixels, i, self.w);
+            sum += AGAIN if (d == before).all() else learnt.sum(d);
+            before = d;
+            i += 4;
+        }
+        if sum > least { break }
+    }
+    return sum;
+};
+
+// The predictor of each tile (as a picture of them has it), of those that
+// `tried` has a bit for, and in `out` what is left of the pixels.
+tell_apart := proc(a: Allocator, pixels: *[]u32, w: usize, h: usize, side: u32, tried: u32, out: *mut []u32) -> Result(AllocError, *mut []u32) {
+    across := tiles(w, side);
+    down := tiles(h, side);
+    modes := try a.alloc(u32, across * down);
+    size := usize.from(1) << usize.from(side);
+    learnt: Learnt = undefined;
+    learnt mut&.start();
+    for ty: in 0..down {
+        learnt mut&.learn();
+        for tx: in 0..across {
+            part := Part{ .pixels = pixels, .w = w, .x0 = std.math.max(tx * size, 1), .x1 = 0, .y0 = std.math.max(ty * size, 1), .y1 = std.math.min(ty * size + size, h) };
+            part.x1 = part.x0 + ((std.math.max(std.math.min(tx * size + size, w), part.x0) - part.x0) & ~usize.from(3));
+            best: u32 = 11;
+            if part.x1 > part.x0 and part.y1 > part.y0 {
+                // first that of the tile beside it, which is often right
+                left := modes[ty * across + tx - 1]* >> 8 & 15 if tx > 0 else 11;
+                above := modes[(ty - 1) * across + tx]* >> 8 & 15 if ty > 0 else 11;
+                least: f32 = 1e30;
+                for turn: in 0..2 {
+                    for _ in Predictor.variants, mode: in 0.. {
+                        if (mode == left) != (turn == 0) or tried >> mode & 1 == 0 { continue }
+                        // (the picture of the predictors takes room too)
+                        bits: f32 = (0.0 if mode == left else 2.0) + (0.0 if mode == above else 2.0);
+                        bits += part.bits(mode, learnt&, least);
+                        if bits < least {
+                            least = bits;
+                            best = mode;
+                        }
+                    }
+                }
+                for _ in Predictor.variants, mode: in 0.. {
+                    if mode != best { continue }
+                    before := P.splat(u32.max);
+                    for y: in part.y0..part.y1 {
+                        i := y * w + part.x0;
+                        while i < y * w + part.x1 {
+                            d := differ4(mode, pixels, i, w);
+                            if !(d == before).all() { learnt mut&.add(d) }
+                            before = d;
+                            i += 4;
+                        }
+                    }
+                }
+            }
+            modes[ty * across + tx]* = 0xff000000 | best << 8;
+        }
+    }
+    // the first row and column have their own
+    out[0]* = apart(pixels[0]*, 0xff000000);
+    for x: in 1..w { out[x]* = apart(pixels[x]*, pixels[x - 1]*) }
+    for y: in 1..h {
+        out[y * w]* = apart(pixels[y * w]*, pixels[(y - 1) * w]*);
+        x: usize = 1;
+        while x < w {
+            tx := x >> usize.from(side);
+            end := std.math.min((tx + 1) << usize.from(side), w);
+            mode := modes[(y >> usize.from(side)) * across + tx]* >> 8 & 15;
+            for _ in Predictor.variants, m: in 0.. {
+                if mode == m { differences(m, pixels, y * w + x, w, end - x, out) }
+            }
+            x = end;
+        }
+    }
+    return modes;
+};
+
+// Green taken out of red and blue, which in most photos rise and fall with it.
+take_green := proc(pixels: *mut []u32) {
+    i: usize = 0;
+    while i + 4 <= pixels.len {
+        p := at4(pixels, i);
+        green := (p >> 8) & 0xff;
+        take_apart(p, green | green << 16).store(pixels[i..i + 4]);
+        i += 4;
+    }
+    for p: in pixels[i..] {
+        green := (p* >> 8) & 0xff;
+        p* = apart(p*, green | green << 16);
+    }
+};
+
+// How much of green is in the red and the blue of a tile, and of red in its
+// blue, in 32nds.
+Tint := struct { green_red: i32 = 0, green_blue: i32 = 0, red_blue: i32 = 0 };
+
+Tint.pixel := proc(self: Self) -> u32 {
+    byte := proc(v: i32) -> u32 { return u32.bitcast(v) & 0xff };
+    return 0xff000000 | byte(self.red_blue) << 16 | byte(self.green_blue) << 8 | byte(self.green_red);
+};
+
+// Red and blue of four pixels without what `t` says, as signed bytes.
+untinted := proc.inline(p: P, greens: I, reds: I) -> I {
+    all := I.bitcast(p);
+    green := (all >> 8).shuffle([0, 0, 2, 2, 4, 4, 6, 6]);
+    red := ((all << 8) >> 8).shuffle([1, 1, 3, 3, 5, 5, 7, 7]);
+    out := I.bitcast(p & 0x00ff00ff) - (green * greens >> 5) - (red * reds >> 5);
+    return (out << 8) >> 8;
+};
+
+Tint.greens := proc.inline(self: Self) -> I {
+    r := i16.truncate(self.green_red);
+    b := i16.truncate(self.green_blue);
+    return [b, r, b, r, b, r, b, r];
+};
+
+Tint.reds := proc.inline(self: Self) -> I {
+    b := i16.truncate(self.red_blue);
+    return [b, 0, b, 0, b, 0, b, 0];
+};
+
+// A tile, and the best tint for it so far, with how many bits its red and
+// its blue take then.
+Tile := struct {
+    pixels: *[]u32,
+    at: usize,
+    w: usize,
+    across: usize,
+    down: usize,
+    learnt: *Learnt,
+    best: Tint = .{ },
+    red: f32 = 1e30,
+    blue: f32 = 1e30,
+};
+
+// Tries `t`, red and blue each for itself; one that is not free costs a few bits.
+Tile.try_tint := proc(this: *mut Self, t: Tint, free: bool = false) {
+    red: f32 = 0.0 if free else 6.0;
+    blue := red;
+    bits := this*.learnt*.bits&;
+    before := P.splat(u32.max);
+    for y: in 0..this*.down {
+        x: usize = 0;
+        while x < this*.across {
+            p := at4(this*.pixels, this*.at + y * this*.w + x);
+            x += 4;
+            if (p == before).all() { continue }
+            before = p;
+            v := untinted(p, t.greens(), t.reds());
+            for k: in 0..4 {
+                blue += bits*[0][usize.from(i32.from(v[2 * k]) & 255)];
+                red += bits*[2][usize.from(i32.from(v[2 * k + 1]) & 255)];
+            }
+        }
+        if red > this*.red and blue > this*.blue { break }
+    }
+    if red < this*.red {
+        this*.red = red;
+        this*.best.green_red = t.green_red;
+    }
+    if blue < this*.blue {
+        this*.blue = blue;
+        this*.best.green_blue = t.green_blue;
+        this*.best.red_blue = t.red_blue;
+    }
+};
+
+// Tries tints around the best, in smaller and smaller steps.
+Tile.search := proc(this: *mut Self) {
+    step: i32 = 8;
+    while step > 0 {
+        at := this*.best;
+        near := proc(v: i32) -> i32 { return std.math.clamp(v, -128, 127) };
+        this.try_tint(.{ .green_red = near(at.green_red + step), .green_blue = near(at.green_blue + step), .red_blue = at.red_blue });
+        this.try_tint(.{ .green_red = near(at.green_red - step), .green_blue = near(at.green_blue - step), .red_blue = at.red_blue });
+        at = this*.best;
+        this.try_tint(.{ .green_red = at.green_red, .green_blue = at.green_blue, .red_blue = near(at.red_blue + step) });
+        this.try_tint(.{ .green_red = at.green_red, .green_blue = at.green_blue, .red_blue = near(at.red_blue - step) });
+        step /= 2;
+    }
+};
+
+// What fits the tile best, if errors count by their squares.
+Tile.fitted := proc(self: Self) -> Tint {
+    gg := V.splat(0.0);
+    gr := V.splat(0.0);
+    gb := V.splat(0.0);
+    rr := V.splat(0.0);
+    rb := V.splat(0.0);
+    for y: in 0..self.down {
+        x: usize = 0;
+        while x < self.across {
+            p := Vec(4, i32).bitcast(at4(self.pixels, self.at + y * self.w + x));
+            g := V.from(p << 16 >> 24);
+            r := V.from(p << 8 >> 24);
+            b := V.from(p << 24 >> 24);
+            gg += g * g;
+            gr += g * r;
+            gb += g * b;
+            rr += r * r;
+            rb += r * b;
+            x += 4;
+        }
+    }
+    part := proc(x: f32) -> i32 { return i32.from(std.math.clamp(std.math.round(x * 32.0), -128.0, 127.0)) };
+    a := gg.sum();
+    b := gr.sum();
+    c := rr.sum();
+    d := gb.sum();
+    e := rb.sum();
+    out: Tint = .{ };
+    if a < 1.0 { return out }
+    out.green_red = part(b / a);
+    whole := a * c - b * b;
+    if whole > 0.05 * a * c {
+        out.green_blue = part((d * c - e * b) / whole);
+        out.red_blue = part((a * e - b * d) / whole);
+    } else {
+        out.green_blue = part(d / a);
+    }
+    return out;
+};
+
+// The tint of each tile (as a picture of them has it), taken out of `pixels`.
+take_tints := proc(a: Allocator, pixels: *mut []u32, w: usize, h: usize, side: u32, search: bool) -> Result(AllocError, *mut []u32) {
+    across := tiles(w, side);
+    down := tiles(h, side);
+    tints := try a.alloc(u32, across * down);
+    size := usize.from(1) << usize.from(side);
+    learnt: Learnt = undefined;
+    learnt mut&.start();
+    for ty: in 0..down {
+        learnt mut&.learn();
+        left: Tint = .{ };
+        for tx: in 0..across {
+            x0 := tx * size;
+            x1 := std.math.min(x0 + size, w);
+            y0 := ty * size;
+            y1 := std.math.min(y0 + size, h);
+            t := Tile{ .pixels = pixels, .at = y0 * w + x0, .w = w, .across = (x1 - x0) & ~usize.from(3), .down = y1 - y0, .learnt = learnt& };
+            if t.across > 0 {
+                t mut&.try_tint(left, true);
+                t mut&.try_tint(.{ });
+                t mut&.try_tint(t.fitted());
+                if search { t mut&.search() }
+            }
+            left = t.best;
+            before := P.splat(u32.max);
+            tints[ty * across + tx]* = left.pixel();
+            for y: in y0..y1 {
+                row := pixels[y * w + x0..y * w + x1];
+                x: usize = 0;
+                while x < row.len {
+                    // (past the tile's end nothing is kept)
+                    n := std.math.min(row.len - x, 4);
+                    some: [4]u32 = [0].repeat(4);
+                    std.mem.copy(some mut&[..n], row[x..x + n]);
+                    p := P.from(some);
+                    p = p & 0xff00ff00 | P.bitcast(untinted(p, left.greens(), left.reds())) & 0x00ff00ff;
+                    some = ([4]u32).from(p);
+                    std.mem.copy(row[x..x + n], some&[..n]);
+                    if n == 4 and !(p == before).all() { learnt mut&.add(p) }
+                    before = p;
+                    x += 4;
+                }
+            }
+        }
+    }
+    return tints;
+};
+
+// ---------------------------------------------------------------- repeats
+
+FARTHEST := (1 << 20) - 120;
+LONGEST := 2048;                // (the format has 4096)
+
+// What is at a place of the picture, in one number: a repeat (how long less
+// 1, from bit 20 on, and how far back, below) or 0; at first the longest
+// there, then what the way through the picture has. The top bit says that
+// the pixel is in the cache of colours.
+CACHED: u32 = 1 << 31;
+
+repeat_of := proc.inline(length: u32, far: u32) -> u32 { return (length - 1) << 20 | far };
+length_of := proc.inline(step: u32) -> u32 { return (step >> 20 & 0x7ff) + 1 };
+far_of := proc.inline(step: u32) -> u32 { return step & 0xfffff };
+
+// How many pixels are the same from `x` and from `y` on, `most` at most.
+same := proc.inline(pixels: *[]u32, x: usize, y: usize, most: usize) -> usize {
+    n: usize = 0;
+    while n + 4 <= most {
+        e := at4(pixels, x + n) == at4(pixels, y + n);
+        if !e.all() { break }
+        n += 4;
+    }
+    while n < most and pixels[x + n]* == pixels[y + n]* { n += 1 }
+    return n;
+};
+
+// The longest repeat at each place into `steps`, of those that are found.
+//
+// The places whose first two pixels have the same hash follow each other in
+// a chain, the latest first. A place takes 20 bits, as far back as a repeat
+// can be, and beside it are 12 more bits of the hash: most places that have
+// nothing in common are passed by without a look at their pixels.
+find_repeats := proc(a: Allocator, pixels: *[]u32, steps: *mut []u32, effort: Effort) -> Result(AllocError) {
+    WINDOW: usize = 1 << 20;
+    n := pixels.len;
+    hash_bits: u32 = 14 if n < 1 << 14 else 16 if n < 1 << 18 else 18;
+    heads := try a.alloc(u32, usize.from(1) << usize.from(hash_bits));
+    defer a.free(heads);
+    std.mem.set(heads, u32.max);
+    chain := try a.alloc(u32, std.math.min(n, WINDOW));
+    defer a.free(chain);
+    run: u32 = 0;                   // how many pixels after this one are the same as it
+    sure: usize = 0;                // places before this have their repeat already
+    before: usize = 0;              // how long the one of the place before is
+    far: usize = 0;                 // and how far back
+    vain: u32 = 0;                  // places without one worth its room, one after another
+    for i: in 0..n {
+        if i >= sure { steps[i]* = 0 }
+        if i + 1 >= n { break }
+        // in a run, places as far from its end go together
+        if run > 0 {
+            run -= 1;
+        } else {
+            while run < LONGEST and i + usize.from(run) + 1 < n and pixels[i + usize.from(run) + 1]* == pixels[i]* { run += 1 }
+        }
+        next := pixels[i + 1]* if run < 2 else run;
+        key := u64.wrapping.mul(u64.from(pixels[i]*) << 32 | u64.from(next), 0x9e3779b97f4a7c15 if run < 2 else 0xc2b2ae3d27d4eb4f);
+        slot := usize.from(key >> u64.from(64 - hash_bits));
+        check := u32.truncate(key >> u64.from(64 - hash_bits - 12)) << 20;
+        here := u32.truncate(i & (WINDOW - 1));
+        if i >= sure and (vain < 512 or i & 3 == 0) {
+            most := std.math.min(n - i, LONGEST);
+            // (what was found one before goes on here, and only more is worth it)
+            best := before - 1 if before > 2 else 1;
+            // (in a photo there are hardly any, and it isn't worth to look long)
+            tries := effort.depth / 4 if best >= 16 else std.math.max(effort.depth >> std.math.min(vain / 64, 16), 1);
+            c := heads[slot]*;
+            back: usize = 0;
+            while c != u32.max and tries > 0 and best < most {
+                further := usize.from(u32.wrapping.sub(here, c) & (WINDOW - 1));
+                if further <= back or further > FARTHEST or further > i { break }
+                back = further;
+                at := i - back;
+                if (c ^ check) >> 20 == 0 and pixels[at + best]* == pixels[i + best]* and pixels[at + best / 2]* == pixels[i + best / 2]* {
+                    length := same(pixels, at, i, most);
+                    if length > best {
+                        best = length;
+                        far = back;
+                        if best >= usize.from(effort.nice) { break }
+                    }
+                }
+                tries -= 1;
+                c = chain[at & (WINDOW - 1)]*;
+            }
+            before = best;
+            vain = 0 if best > 3 else vain + 1;
+            if best > 1 {
+                steps[i]* = repeat_of(u32.truncate(best), u32.truncate(far));
+                if best >= usize.from(effort.nice) {
+                    // the places in it go on with it, but for the last ones
+                    sure = i + best - usize.from(effort.nice) / 2;
+                    for k: in 1..best - usize.from(effort.nice) / 2 { steps[i + k]* = repeat_of(u32.truncate(best - k), u32.truncate(far)) }
+                    before = usize.from(effort.nice) / 2 + 1;
+                }
+                // (it may begin at a place that was not looked at)
+                k: usize = 1;
+                while k < 4 and k <= i and steps[i - k]* == 0 and best + k <= LONGEST and i - k >= far and pixels[i - k]* == pixels[i - k - far]* {
+                    steps[i - k]* = repeat_of(u32.truncate(best + k), u32.truncate(far));
+                    k += 1;
+                }
+            }
+        }
+        if i >= sure and vain >= 512 and i & 3 != 0 { before = 0 }
+        chain[i & (WINDOW - 1)]* = heads[slot]*;
+        heads[slot]* = here | check;
+    }
+    return .ok;
+};
+
+// ---------------------------------------------------------------- the way through the picture
+
+// What each symbol costs, in 256ths of a bit; those of lengths and
+// distances with the bits after them.
+Costs := struct {
+    green: [256 + LENGTHS + (1 << CACHE_MOST)]u32 = undefined,
+    red: [256]u32 = undefined,
+    blue: [256]u32 = undefined,
+    alpha: [256]u32 = undefined,
+    far: [FARS]u32 = undefined,
+};
+
+// By how often each symbol comes, laid out as `p` has it.
+Costs.set := proc(this: *mut Self, p: Parts, counts: *[]u32) {
+    fill := proc(counts: *[]u32, out: *mut []u32) {
+        total: u64 = 0;
+        for c: in counts { total += u64.from(c*) }
+        all := log2_of(f32.from(std.math.max(total, 1)));
+        for c: in counts, o: in out {
+            // (one that has not come yet costs a bit more than one that has, once)
+            bits := all - log2_of(f32.from(c*)) if c* > 0 else all + 2.0;
+            o* = u32.from(std.math.max(bits, 0.0) * 256.0);
+        }
+    };
+    fill(counts[..p.greens], this*.green mut&[..p.greens]);
+    fill(counts[p.start(1)..p.start(2)], this*.red mut&);
+    fill(counts[p.start(2)..p.start(3)], this*.blue mut&);
+    fill(counts[p.start(3)..p.start(4)], this*.alpha mut&);
+    fill(counts[p.start(4)..p.start(5)], this*.far mut&);
+    for c: in this*.green mut&[256..256 + LENGTHS], k: in 0.. { c* += 256 * extra_bits(u32.truncate(k)) }
+    for c: in this*.far mut&[..], k: in 0.. { c* += 256 * extra_bits(u32.truncate(k)) }
+};
+
+Costs.pixel := proc.inline(this: *Self, p: u32) -> u32 {
+    return this*.green[usize.from(p >> 8 & 0xff)] + this*.red[usize.from(p >> 16 & 0xff)] + this*.blue[usize.from(p & 0xff)] + this*.alpha[usize.from(p >> 24)];
+};
+
+extra_bits := proc(code: u32) -> u32 { return 0 if code < 4 else (code - 2) >> 1 };
+
+// The longest length that each code stands for.
+ends := proc() -> [LENGTHS]u32 {
+    out: [LENGTHS]u32 = undefined;
+    for v: u32 in 1..LONGEST + 1 {
+        code := code_of(v);
+        out[code] = v;
+    }
+    out[22] = LONGEST;
+    out[23] = LONGEST;
+    return out;
+};
+ENDS: [LENGTHS]u32 = ends();
+
+// The number that the file has for a distance: below 121 for the places
+// around a pixel, in this row and the seven above.
+Near := struct {
+    w: usize,
+    codes: [8 * 16]u32,         // by rows up, and 8 less columns to the right
+};
+
+Near.of := proc(w: usize) -> Self {
+    out := Self{ .w = w, .codes = [0].repeat(128) };
+    for v: in vp8l.DISTANCE_MAP&, k: in 0.. { out.codes[usize.from(v*)] = u32.truncate(k) + 1 }
+    return out;
+};
+
+Near.code := proc.inline(this: *Self, far: usize) -> u32 {
+    up := far / this*.w;
+    left := far - up * this*.w;
+    code: u32 = 0;
+    if left <= 8 and up < 8 {
+        code = this*.codes[up * 16 + 8 - left];
+    } else if left + 8 > this*.w and up < 7 {
+        code = this*.codes[(up + 1) * 16 + 8 + this*.w - left];
+    }
+    return code if code != 0 else u32.truncate(far) + 120;
+};
+
+ROUND := 4096;                  // costs kept: more than the longest repeat
+
+// The way from the end of the picture back: at each place the cheapest of its
+// pixel, its place in the cache, the repeat found for it and those of the
+// pixels right beside and above it. Costs are compared by their
+// differences, as they come around.
+Way := struct {
+    costs: *Costs,
+    near: *Near,
+    cache_bits: u32,
+};
+
+Way.choose := proc(self: Self, pixels: *[]u32, steps: *mut []u32, after: *mut [ROUND]u32) {
+    w := self.near*.w;
+    // the places beside a pixel, the cheapest first
+    CLOSE := 4;
+    close: [4]usize = [1, w, w + 1, std.math.max(w, 2) - 1];
+    close_costs: [4]u32 = undefined;
+    for d: in close&, k: in 0.. { close_costs[k] = self.costs*.far[code_of(self.near.code(d*))] }
+    for i: in 1..CLOSE {
+        for k: in 1..i + 1 by -1 {
+            if close_costs[k] < close_costs[k - 1] {
+                std.mem.swap(close_costs[k] mut&, close_costs[k - 1] mut&);
+                std.mem.swap(close[k] mut&, close[k - 1] mut&);
+            }
+        }
+    }
+    lengths: [4]u32 = [0].repeat(4);
+    shift := 32 - self.cache_bits;
+    n := pixels.len;
+    after*[n % ROUND] = 0;
+    i := n;
+    while i > 0 {
+        i -= 1;
+        p := pixels[i]*;
+        found := steps[i]*;
+        next := after*[(i + 1) % ROUND];
+        cost := self.costs.pixel(p);
+        step: u32 = 0;
+        if found & CACHED != 0 {
+            c := self.costs*.green[256 + LENGTHS + usize.from(u32.wrapping.mul(p, CACHE_HASH) >> shift)];
+            if c <= cost {
+                cost = c;
+                step = CACHED;
+            }
+        }
+        cost = u32.wrapping.add(cost, next);
+        // repeats from there, and only where they are longer than from a
+        // place that costs less
+        longest: u32 = 1;
+        cheap: u32 = 0;
+        for d: in close&, k: in 0..CLOSE {
+            if i < d* or pixels[i - d*]* != p {
+                lengths[k] = 0;
+                continue;
+            }
+            length := std.math.min(lengths[k] + 1, LONGEST);
+            lengths[k] = length;
+            if length <= longest { continue }
+            self.weigh(after, i, length, longest, u32.truncate(d*), close_costs[k], cost mut&, step mut&);
+            longest = length;
+            cheap = close_costs[k];
+        }
+        if found & ~CACHED != 0 {
+            length := std.math.min(length_of(found), u32.truncate(std.math.min(n - i, LONGEST)));
+            far := far_of(found);
+            code_cost := self.costs*.far[code_of(self.near.code(usize.from(far)))];
+            if length > longest or code_cost < cheap {
+                self.weigh(after, i, length, longest if code_cost >= cheap else 1, far, code_cost, cost mut&, step mut&);
+            }
+        }
+        steps[i]* = step;
+        after*[i % ROUND] = cost;
+    }
+};
+
+// Whether a repeat from `far` back, of up to `length` pixels but more than
+// `above`, is cheaper than `cost`: the whole of it, or as far as one of the
+// next shorter codes for a length goes.
+Way.weigh := proc.inline(self: Self, after: *[ROUND]u32, i: usize, length: u32, above: u32, far: u32, code_cost: u32, cost: *mut u32, step: *mut u32) {
+    code := code_of(length);
+    low := code - 5 if code > 6 else 1;
+    much := length;
+    while true {
+        c := u32.wrapping.add(after*[(i + usize.from(much)) % ROUND], self.costs*.green[256 + code] + code_cost);
+        if i32.bitcast(u32.wrapping.sub(c, cost*)) < 0 {
+            cost* = c;
+            step* = repeat_of(much, far);
+        }
+        if code <= low { break }
+        code -= 1;
+        much = ENDS[code];
+        if much <= above { break }
+    }
+};
+
+CACHE_HASH: u32 = 0x1e35a7bd;
+
+// ---------------------------------------------------------------- codes
+
+// The longest code, and the most symbols of one.
+LIMIT := 15;
+SYMBOLS := 256 + LENGTHS + (1 << CACHE_MOST);
+
+// The length of each symbol's code by how often it comes: the best there
+// are, or nearly so where one would be longer than `limit`. How many
+// symbols come at all.
+code_lengths := proc(counts: *[]u32, limit: usize, lengths: *mut []u8) -> usize {
+    // those that come at all, the rarest first
+    room: [SYMBOLS]u64 = undefined;
+    n: usize = 0;
+    for c: in counts, symbol: in 0.. {
+        lengths[symbol]* = 0;
+        if c* > 0 {
+            room[n] = u64.from(c*) << 16 | u64.from(symbol);
+            n += 1;
+        }
+    }
+    if n < 2 {
+        if n == 1 { lengths[usize.from(room[0] & 0xffff)]* = 1 }
+        return n;
+    }
+    order := room mut&[..n];
+    std.sort.sort(order);
+    // the tree: again and again the two lightest of the leaves and of the
+    // knots so far (which are made in order) are joined
+    weights: [2 * SYMBOLS]u32 = undefined;
+    parents: [2 * SYMBOLS]u16 = undefined;
+    for key: in order, i: in 0.. { weights[i] = u32.truncate(key* >> 16) }
+    leaf: usize = 0;
+    knot := n;
+    for made: in n..2 * n - 1 {
+        weight: u32 = 0;
+        for _ in 0..2 {
+            lightest: usize = undefined;
+            if leaf < n and (knot == made or weights[leaf] <= weights[knot]) {
+                lightest = leaf;
+                leaf += 1;
+            } else {
+                lightest = knot;
+                knot += 1;
+            }
+            parents[lightest] = u16.truncate(made);
+            weight += weights[lightest];
+        }
+        weights[made] = weight;
+    }
+    // how many codes there are of each length (`weights` holds the depths from here on)
+    of_length: [LIMIT + 1]u32 = [0].repeat(LIMIT + 1);
+    weights[2 * n - 2] = 0;
+    i := 2 * n - 2;
+    while i > 0 {
+        i -= 1;
+        depth := weights[usize.from(parents[i])] + 1;
+        weights[i] = depth;
+        if i < n { of_length[std.math.min(usize.from(depth), limit)] += 1 }
+    }
+    // those cut to `limit` take too much of it: a shorter code becomes one
+    // bit longer and has one of them beside it
+    taken: u32 = 0;
+    for length: in 1..limit + 1 { taken += of_length[length] << u32.from(limit - length) }
+    while taken > u32.from(1) << u32.from(limit) {
+        length := limit - 1;
+        while of_length[length] == 0 { length -= 1 }
+        of_length[length] -= 1;
+        of_length[length + 1] += 2;
+        of_length[limit] -= 1;
+        taken -= 1;
+    }
+    // the longest for the rarest
+    next: usize = 0;
+    length := limit;
+    while length > 0 {
+        for _ in 0..of_length[length] {
+            lengths[usize.from(order[next]* & 0xffff)]* = u8.truncate(length);
+            next += 1;
+        }
+        length -= 1;
+    }
+    return n;
+};
+
+// A symbol's code, the first bit lowest, and from bit 16 on how many bits
+// it has.
+Code := u32;
+
+// The codes that go with `lengths`. A lone symbol takes no bits at all.
+make_codes := proc(lengths: *[]u8, some: usize, codes: *mut []Code) {
+    next: [LIMIT + 2]u32 = [0].repeat(LIMIT + 2);
+    for l: in lengths { next[usize.from(l*) + 1] += 1 }
+    next[1] = 0;
+    for l: in 1..LIMIT + 1 { next[l + 1] = (next[l + 1] + next[l]) << 1 }
+    for l: in lengths, symbol: in 0.. {
+        n := u32.from(l*);
+        if n == 0 or some < 2 {
+            codes[symbol]* = 0;
+            continue;
+        }
+        code := next[usize.from(n)];
+        next[usize.from(n)] += 1;
+        codes[symbol]* = std.math.bit_reverse(code) >> (32 - n) | n << 16;
+    }
+};
+
+// How a code's lengths are written: themselves (0 to 15), or 16 (the last
+// one that wasn't 0, 3 to 6 times), 17 and 18 (3 to 10 and 11 to 138 zeros),
+// with what follows each.
+write_code := proc(out: *mut Sink, lengths: *[]u8, some: usize) -> Result(AllocError) {
+    last := lengths.len;
+    while last > 0 and lengths[last - 1]* == 0 { last -= 1 }
+    // one symbol or two are named, if a byte can do it
+    if some == 0 { return out.put(1, 4) }
+    if some <= 2 and last <= 256 {
+        first: usize = 0;
+        while lengths[first]* == 0 { first += 1 }
+        try out.put(1 | u32.truncate(some - 1) << 1, 2);
+        if first < 2 { try out.put(u32.truncate(first) << 1, 2) } else { try out.put(1 | u32.truncate(first) << 1, 9) }
+        if some == 2 { try out.put(u32.truncate(last - 1), 8) }
+        return .ok;
+    }
+    runs: [SYMBOLS]u16 = undefined;         // a symbol, and from bit 8 on what follows it
+    n: usize = 0;
+    counts: [19]u32 = [0].repeat(19);
+    before: u8 = 8;
+    i: usize = 0;
+    while i < last {
+        l := lengths[i]*;
+        end := i + 1;
+        while end < last and lengths[end]* == l { end += 1 }
+        length := end - i;
+        i = end;
+        if l != 0 and l != before {
+            runs[n] = u16.from(l);
+            n += 1;
+            counts[usize.from(l)] += 1;
+            before = l;
+            length -= 1;
+        }
+        while length > 0 {
+            symbol: usize = usize.from(l);
+            much: usize = 1;
+            extra: usize = 0;
+            if l == 0 and length >= 11 {
+                symbol = 18;
+                much = std.math.min(length, 138);
+                extra = much - 11;
+            } else if length >= 3 {
+                symbol = 17 if l == 0 else 16;
+                many: usize = 10 if l == 0 else 6;
+                much = std.math.min(length, many);
+                extra = much - 3;
+            }
+            runs[n] = u16.truncate(symbol | extra << 8);
+            n += 1;
+            counts[symbol] += 1;
+            length -= much;
+        }
+    }
+    own: [19]u8 = undefined;
+    codes: [19]Code = undefined;
+    kinds := code_lengths(counts&, 7, own mut&);
+    make_codes(own&, kinds, codes mut&);
+    used: usize = 19;
+    while used > 4 and own[usize.from(vp8l.CODE_LENGTH_ORDER[used - 1])] == 0 { used -= 1 }
+    try out.put(u32.truncate(used - 4) << 1, 5);
+    for k: in vp8l.CODE_LENGTH_ORDER&[..used] { try out.put(u32.from(own[usize.from(k*)]), 3) }
+    if last == lengths.len {
+        try out.put(0, 1);
+    } else {
+        // how many runs there are, in as many pairs of bits as it takes
+        much := u32.truncate(n - 2);
+        pairs: u32 = 1;
+        while much >> (2 * pairs) != 0 { pairs += 1 }
+        try out.put(1 | (pairs - 1) << 1, 4);
+        try out.put(much, 2 * pairs);
+    }
+    for r: in runs&[..n] {
+        symbol := usize.from(r* & 0xff);
+        c := codes[symbol];
+        try out.put(c & 0xffff, c >> 16);
+        if symbol >= 16 { try out.put(u32.from(r* >> 8), 2 if symbol == 16 else 3 if symbol == 17 else 7) }
+    }
+    return .ok;
+};
+
+// ---------------------------------------------------------------- sets of codes
+
+// What is coded: pixels, what stands for them, and the parts of the picture
+// that share sets of codes.
+Coded := struct {
+    pixels: *[]u32,
+    steps: *[]u32,
+    near: *Near,
+    cache_bits: u32,
+};
+
+// How often each symbol comes, in the tiles: `room` has a set of counts for each.
+Coded.count := proc(this: *Self, w: usize, side: u32, across: usize, parts: Parts, room: *mut []u32) {
+    size := parts.start(5);
+    i: usize = 0;
+    x: usize = 0;
+    y: usize = 0;
+    while i < this*.pixels.len {
+        tile := (y >> usize.from(side)) * across + (x >> usize.from(side));
+        length := this.tally(i, parts, room[tile * size..(tile + 1) * size]);
+        i += length;
+        x += length;
+        while x >= w {
+            x -= w;
+            y += 1;
+        }
+    }
+};
+
+// Counts what is at place `i`, and says how many pixels it stands for.
+Coded.tally := proc.inline(this: *Self, i: usize, parts: Parts, counts: *mut []u32) -> usize {
+    step := this*.steps[i]*;
+    p := this*.pixels[i]*;
+    if step == 0 {
+        count_pixel(parts, counts, p);
+        return 1;
+    }
+    if step == CACHED {
+        counts[256 + LENGTHS + usize.from(u32.wrapping.mul(p, CACHE_HASH) >> (32 - this*.cache_bits))]* += 1;
+        return 1;
+    }
+    length := length_of(step);
+    counts[256 + code_of(length)]* += 1;
+    counts[parts.greens + 768 + code_of(this*.near.code(usize.from(far_of(step))))]* += 1;
+    return usize.from(length);
+};
+
+add_to := proc(sum: *mut []u32, x: *[]u32) {
+    i: usize = 0;
+    while i + 4 <= x.len {
+        (P.from(sum[i..i + 4]) + at4(x, i)).store(sum[i..i + 4]);
+        i += 4;
+    }
+};
+
+// What the symbols in `counts` take with codes of `lengths` (in bits).
+times := proc(counts: *[]u32, lengths: *[]f32) -> f32 {
+    sum := V.splat(0.0);
+    i: usize = 0;
+    while i + 4 <= counts.len {
+        sum += V.from(Vec(4, i32).bitcast(at4(counts, i))) * V.from(lengths[i..i + 4]);
+        i += 4;
+    }
+    return sum.sum();
+};
+
+// The symbols of a tile that has at most `ROOM` of them, else none.
+Few := struct {
+    count: usize = 0,
+    symbols: [ROOM]u16 = undefined,
+    counts: [ROOM]f32 = undefined,
+};
+
+ROOM := 96;
+
+Few.fill := proc(this: *mut Self, counts: *[]u32) {
+    n: usize = 0;
+    for c: in counts, symbol: in 0.. {
+        if c* == 0 { continue }
+        if n == ROOM {
+            this*.count = 0;
+            return;
+        }
+        this*.symbols[n] = u16.truncate(symbol);
+        this*.counts[n] = f32.from(c*);
+        n += 1;
+    }
+    this*.count = n;
+};
+
+Few.times := proc(this: *Self, lengths: *[]f32) -> f32 {
+    sum: f32 = 0.0;
+    for s: in this*.symbols&[..this*.count], c: in this*.counts&[..this*.count] { sum += c* * lengths[usize.from(s*)]* }
+    return sum;
+};
+
+// Which set of codes each tile has, in `of`: those that look alike share
+// one, which saves the room that sets take. `counts` has the tiles'; how
+// many sets there are, whose counts are at its start then.
+share_sets := proc(a: Allocator, parts: Parts, counts: *mut []u32, of: *mut []u32, effort: Effort) -> Result(AllocError, usize) {
+    size := parts.start(5);
+    n := of.len;
+    if n == 1 {
+        of[0]* = 0;
+        return 1;
+    }
+    // at first by how much each channel of a tile takes
+    kinds := try a.alloc([3]f32, n);
+    defer a.free(kinds);
+    low: [3]f32 = [1e30].repeat(3);
+    high: [3]f32 = [0.0].repeat(3);
+    for k: in kinds, t: in 0.. {
+        mine := counts[t * size..(t + 1) * size];
+        for c: in 0..3 {
+            k*[c] = part_bits(mine[parts.start(c)..parts.start(c + 1)], null);
+            low[c] = std.math.min(low[c], k*[c]);
+            high[c] = std.math.max(high[c], k*[c]);
+        }
+    }
+    each: usize = 5 if effort.groups >= 125 else 4 if effort.groups >= 64 else 2;
+    while each > 1 and each * each * each * 2 > n { each -= 1 }
+    most := each * each * each;
+    sums := try a.alloc(u32, most * size);
+    defer a.free(sums);
+    lengths := try a.alloc(f32, most * size);
+    defer a.free(lengths);
+    for k: in kinds, t: in 0.. {
+        g: usize = 0;
+        for c: in 0..3 {
+            wide := high[c] - low[c];
+            place := usize.from((k*[c] - low[c]) / wide * f32.from(each) * 0.999) if wide > 0.0 else 0;
+            g = g * each + place;
+        }
+        of[t]* = u32.truncate(g);
+    }
+    // the symbols of tiles that have few of them
+    used := try a.alloc(bool, most);
+    defer a.free(used);
+    few := try a.alloc(Few, n);
+    defer a.free(few);
+    for f: in few, t: in 0.. { f.fill(counts[t * size..(t + 1) * size]) }
+    groups := most;
+    gather := proc(counts: *[]u32, of: *[]u32, size: usize, sums: *mut []u32) {
+        std.mem.set(sums, 0);
+        for g: in of, t: in 0.. { add_to(sums[usize.from(g*) * size..(usize.from(g*) + 1) * size], counts[t * size..(t + 1) * size]) }
+    };
+    gather(counts, of, size, sums);
+    for _ in 0..effort.turns {
+        // each tile goes where it takes the least
+        std.mem.set(used, false);
+        for g: in of { used[usize.from(g*)]* = true }
+        for g: in 0..groups { set_lengths(parts, sums[g * size..(g + 1) * size], lengths[g * size..(g + 1) * size]) }
+        for g: in of, t: in 0.. {
+            mine := counts[t * size..(t + 1) * size];
+            least: f32 = 1e30;
+            for one: in 0..groups {
+                if !used[one]* { continue }
+                its := lengths[one * size..(one + 1) * size];
+                bits := few[t].times(its) if few[t]*.count > 0 else times(mine, its);
+                if bits < least {
+                    least = bits;
+                    g* = u32.truncate(one);
+                }
+            }
+        }
+        gather(counts, of, size, sums);
+    }
+    // two sets become one as long as that saves room
+    costs := try a.alloc(f32, groups);
+    defer a.free(costs);
+    to := try a.alloc(u32, groups);         // what became of each
+    defer a.free(to);
+    for c: in costs, g: in 0.. {
+        c* = set_bits(parts, sums[g * size..(g + 1) * size]);
+        to[g]* = u32.truncate(g);
+    }
+    gains := try a.alloc(f32, groups * groups);         // by pairs, the smaller one first
+    defer a.free(gains);
+    gain := proc(parts: Parts, sums: *[]u32, costs: *[]f32, size: usize, x: usize, y: usize) -> f32 {
+        return costs[x]* + costs[y]* - set_bits(parts, sums[x * size..(x + 1) * size], sums[y * size..(y + 1) * size]);
+    };
+    for x: in 0..groups {
+        for y: in x + 1..groups { gains[x * groups + y]* = gain(parts, sums, costs, size, x, y) }
+    }
+    while true {
+        most_gained: f32 = 0.0;
+        bx: usize = 0;
+        by_: usize = 0;
+        for x: in 0..groups {
+            if to[x]* != u32.truncate(x) { continue }
+            for y: in x + 1..groups {
+                if to[y]* == u32.truncate(y) and gains[x * groups + y]* > most_gained {
+                    most_gained = gains[x * groups + y]*;
+                    bx = x;
+                    by_ = y;
+                }
+            }
+        }
+        if most_gained <= 0.0 { break }
+        add_to(sums[bx * size..(bx + 1) * size], sums[by_ * size..(by_ + 1) * size]);
+        costs[bx]* = set_bits(parts, sums[bx * size..(bx + 1) * size]);
+        for t: in to {
+            if t* == u32.truncate(by_) { t* = u32.truncate(bx) }
+        }
+        for y: in 0..groups {
+            if y == bx or to[y]* != u32.truncate(y) { continue }
+            (x:, z:) = (bx, y) if bx < y else (y, bx);
+            gains[x * groups + z]* = gain(parts, sums, costs, size, x, z);
+        }
+    }
+    // numbered as they come
+    numbers := try a.alloc(u32, groups);
+    defer a.free(numbers);
+    std.mem.set(numbers, u32.max);
+    count: usize = 0;
+    for g: in of {
+        k := usize.from(to[usize.from(g*)]*);
+        if numbers[k]* == u32.max {
+            numbers[k]* = u32.truncate(count);
+            count += 1;
+        }
+        g* = numbers[k]*;
+    }
+    for k: in numbers, g: in 0.. {
+        if k* != u32.max { std.mem.copy(counts[usize.from(k*) * size..(usize.from(k*) + 1) * size], sums[g * size..(g + 1) * size]) }
+    }
+    return count;
+};
+
+// How long the code of each symbol would be, in bits.
+set_lengths := proc(parts: Parts, counts: *[]u32, lengths: *mut []f32) {
+    for k: in 0..5 {
+        from := parts.start(k);
+        end := parts.start(k + 1);
+        total: u32 = 0;
+        for c: in counts[from..end] { total += c* }
+        all := log2_of(f32.from(total) + 0.25 * f32.from(end - from));
+        i := from;
+        while i + 4 <= end {
+            n := V.from(Vec(4, i32).bitcast(at4(counts, i)));
+            // (one that did not come counts for a quarter)
+            (V.splat(all) - log2(std.math.vec.max(n, V.splat(0.25)))).store(lengths[i..i + 4]);
+            i += 4;
+        }
+    }
+};
+
+// ---------------------------------------------------------------- a picture of numbers
+
+// Codes `pixels`, a picture `w` wide: repeats, a cache of colours if it
+// helps, and Huffman codes; `top` for the main one, whose parts may have
+// codes of their own.
+code_pixels := proc(a: Allocator, out: *mut Sink, pixels: *[]u32, w: usize, effort: Effort, top: bool) -> Result(AllocError) {
+    n := pixels.len;
+    h := n / w;
+    steps := try a.alloc(u32, n);
+    defer a.free(steps);
+    try find_repeats(a, pixels, steps, effort);
+
+    near := Near.of(w);
+    coded := Coded{ .pixels = pixels, .steps = steps, .near = near&, .cache_bits = 0 };
+    counts := try a.alloc(u32, MOST);
+    defer a.free(counts);
+    costs := try a.create(Costs);
+    defer a.destroy(costs);
+    after := try a.create([ROUND]u32);
+    defer a.destroy(after);
+
+    // what symbols cost, first as if every pixel stood for itself
+    if top { coded.cache_bits = try best_cache(a, pixels, counts) }
+    parts := Parts.with_cache(coded.cache_bits);
+    if coded.cache_bits > 0 { note_cached(pixels, steps, coded.cache_bits) }
+    if !top {
+        std.mem.set(counts, 0);
+        for p: in pixels { count_pixel(parts, counts, p*) }
+    }
+    for c: in counts[256..256 + LENGTHS] { c* = u32.truncate(n / 512) + 1 }
+    for c: in counts[parts.start(4)..parts.start(5)] { c* = u32.truncate(n / 1024) + 1 }
+    costs.set(parts, counts);
+    way := Way{ .costs = costs, .near = near&, .cache_bits = coded.cache_bits };
+    found: *mut []u32 = std.mem.empty(u32);
+    if effort.ways > 1 { found = try a.alloc(u32, n) }
+    defer a.free(found);
+    std.mem.copy(found, steps[..found.len]);
+    way.choose(pixels, steps, after);
+    for _ in 1..effort.ways {
+        // then as they came the time before
+        std.mem.set(counts, 0);
+        i: usize = 0;
+        while i < n { i += coded&.tally(i, parts, counts) }
+        costs.set(parts, counts);
+        std.mem.copy(steps, found);
+        way.choose(pixels, steps, after);
+    }
+
+    if coded.cache_bits > 0 {
+        try out.put(1 | coded.cache_bits << 1, 5);
+    } else {
+        try out.put(0, 1);
+    }
+
+    // the parts of the picture and their sets of codes
+    side: u32 = 9;
+    if top { side = side_of(w, h, effort) }
+    across := tiles(w, side);
+    down := tiles(h, side);
+    size := parts.start(5);
+    of := try a.alloc(u32, across * down if top else 1);
+    defer a.free(of);
+    sets := try a.alloc(u32, of.len * size);
+    defer a.free(sets);
+    std.mem.set(sets, 0);
+    groups: usize = 1;
+    if top {
+        coded&.count(w, side, across, parts, sets);
+        groups = try share_sets(a, parts, sets, of, effort);
+        try out.put(1 if groups > 1 else 0, 1);
+        if groups > 1 {
+            try out.put(side - 2, 3);
+            for g: in of { g* <<= 8 }
+            less := effort;
+            less.ways = 2;
+            try code_pixels(a, out, of, across, less, false);
+            for g: in of { g* >>= 8 }
+        }
+    } else {
+        i: usize = 0;
+        while i < n { i += coded&.tally(i, parts, sets) }
+        of[0]* = 0;
+    }
+
+    lengths := try a.alloc(u8, size);
+    defer a.free(lengths);
+    codes := try a.alloc(Code, groups * size);
+    defer a.free(codes);
+    for g: in 0..groups {
+        for k: in 0..5 {
+            from := parts.start(k);
+            end := parts.start(k + 1);
+            some := code_lengths(sets[g * size + from..g * size + end], LIMIT, lengths[from..end]);
+            try write_code(out, lengths[from..end], some);
+            make_codes(lengths[from..end], some, codes[g * size + from..g * size + end]);
+        }
+    }
+
+    // and the pixels
+    i: usize = 0;
+    x: usize = 0;
+    y: usize = 0;
+    while i < n {
+        set: usize = 0;
+        if groups > 1 { set = usize.from(of[(y >> usize.from(side)) * across + (x >> usize.from(side))]*) }
+        length := try coded&.write(out, i, parts, codes[set * size..(set + 1) * size]);
+        i += length;
+        x += length;
+        while x >= w {
+            x -= w;
+            y += 1;
+        }
+    }
+    return .ok;
+};
+
+// Writes what is at place `i`, and says how many pixels it stands for.
+Coded.write := proc.inline(this: *Self, out: *mut Sink, i: usize, parts: Parts, codes: *[]Code) -> Result(AllocError, usize) {
+    step := this*.steps[i]*;
+    p := this*.pixels[i]*;
+    if step == 0 {
+        g := codes[usize.from(p >> 8 & 0xff)]*;
+        r := codes[parts.greens + usize.from(p >> 16 & 0xff)]*;
+        b := codes[parts.greens + 256 + usize.from(p & 0xff)]*;
+        o := codes[parts.greens + 512 + usize.from(p >> 24)]*;
+        try out.put(g & 0xffff | (r & 0xffff) << (g >> 16), (g >> 16) + (r >> 16));
+        try out.put(b & 0xffff | (o & 0xffff) << (b >> 16), (b >> 16) + (o >> 16));
+        return 1;
+    }
+    if step == CACHED {
+        c := codes[256 + LENGTHS + usize.from(u32.wrapping.mul(p, CACHE_HASH) >> (32 - this*.cache_bits))]*;
+        try out.put(c & 0xffff, c >> 16);
+        return 1;
+    }
+    length := length_of(step);
+    for v: in [length, this*.near.code(usize.from(far_of(step)))]&, k: in 0.. {
+        (symbol:, extra:) = prefix(v*);
+        c := codes[256 + usize.from(symbol) if k == 0 else parts.greens + 768 + usize.from(symbol)]*;
+        try out.put(c & 0xffff, c >> 16);
+        try out.put((v* - 1) & ((u32.from(1) << extra) - 1), extra);
+    }
+    return usize.from(length);
+};
+
+// log2 of the side of the tiles that have a set of codes each.
+side_of := proc(w: usize, h: usize, effort: Effort) -> u32 {
+    side: u32 = effort.side;
+    while tiles(w, side) * tiles(h, side) > 6000 and side < 9 { side += 1 }
+    return side;
+};
+
+// Whether each pixel is in a cache of 2^`bits` colours when it comes, into
+// the top bit of `steps`.
+note_cached := proc(pixels: *[]u32, steps: *mut []u32, bits: u32) {
+    cache: [1 << CACHE_MOST]u32 = [0].repeat(1 << CACHE_MOST);
+    for p: in pixels, s: in steps {
+        slot := usize.from(u32.wrapping.mul(p*, CACHE_HASH) >> (32 - bits));
+        s* = s* & ~CACHED | (CACHED if cache[slot] == p* else 0);
+        cache[slot] = p*;
+    }
+};
+
+// How large a cache of colours makes the pixels smallest, if each stands for
+// itself: log2 of its places, 0 for none. How often each symbol comes then
+// goes to `counts`. (Looked at in a part of a large picture.)
+best_cache := proc(a: Allocator, all: *[]u32, counts: *mut []u32) -> Result(AllocError, u32) {
+    SIZES: [4]u32 = [4, 6, 8, 10];
+    Each := struct { cache: [1 << CACHE_MOST]u32 = [0].repeat(1 << CACHE_MOST), counts: [MOST]u32 = undefined };
+    each := try a.alloc(Each, SIZES.len);
+    defer a.free(each);
+    for e: in each {
+        e* = .{ };
+        std.mem.set(e*.counts mut&, 0);
+    }
+    n := std.math.min(all.len, 1 << 19);
+    from := (all.len - n) / 2;
+    plain := Parts.with_cache(0);
+    std.mem.set(counts, 0);
+    for p: in all[from..from + n] {
+        count_pixel(plain, counts, p*);
+        key := u32.wrapping.mul(p*, CACHE_HASH);
+        for e: in each, k: in 0.. {
+            slot := usize.from(key >> (32 - SIZES[k]));
+            if e*.cache[slot] == p* {
+                e*.counts[256 + LENGTHS + slot] += 1;
+            } else {
+                count_pixel(Parts.with_cache(SIZES[k]), e*.counts mut&, p*);
+                e*.cache[slot] = p*;
+            }
+        }
+    }
+    best: u32 = 0;
+    least := set_bits(plain, counts[..plain.start(5)]);
+    for e: in each, k: in 0.. {
+        size := Parts.with_cache(SIZES[k]).start(5);
+        bits := set_bits(Parts.with_cache(SIZES[k]), e*.counts&[..size]);
+        if bits < least {
+            least = bits;
+            best = SIZES[k];
+            std.mem.copy(counts[..size], e*.counts&[..size]);
+        }
+    }
+    return best;
+};
+
+// The most symbols of a set.
+MOST := SYMBOLS + 3 * 256 + FARS;
+
+count_pixel := proc.inline(parts: Parts, counts: *mut []u32, p: u32) {
+    counts[usize.from(p >> 8 & 0xff)]* += 1;
+    counts[parts.greens + usize.from(p >> 16 & 0xff)]* += 1;
+    counts[parts.greens + 256 + usize.from(p & 0xff)]* += 1;
+    counts[parts.greens + 512 + usize.from(p >> 24)]* += 1;
+};
+
+// ---------------------------------------------------------------- the stream
+
+// What may be done to the pixels first: nothing, a palette, green taken out
+// of red and blue, or that and each told apart from its neighbours, which
+// suits photos, or the latter alone.
+Kind := union { plain:, palette:, green:, apart:, alone: };
+
+// The colours of a picture that has 256 at most, in order, and the place of
+// each in a table by their hash.
+Palette := struct {
+    colours: [256]u32 = undefined,
+    count: usize = 0,
+    places: [1024]u16 = [0].repeat(1024),       // and one more; 0 is a free one
+};
+
+// Where colour `p` is in the table, or would be.
+Palette.place := proc.inline(this: *Self, p: u32) -> usize {
+    at := usize.from(u32.wrapping.mul(p, CACHE_HASH) >> 22);
+    while this*.places[at] != 0 and this*.colours[usize.from(this*.places[at]) - 1] != p { at = (at + 1) & 1023 }
+    return at;
+};
+
+// Notes the colours of `pixels`; false if there are too many.
+Palette.fill := proc(this: *mut Self, pixels: *[]u32) -> bool {
+    before: ?u32 = null;
+    for p: in pixels {
+        if before == p* { continue }
+        before = p*;
+        at := this.place(p*);
+        if this*.places[at] != 0 { continue }
+        if this*.count == 256 { return false }
+        this*.colours[this*.count] = p*;
+        this*.count += 1;
+        this*.places[at] = u16.truncate(this*.count);
+    }
+    // in order, so that most are little more than the one before
+    std.sort.sort(this*.colours mut&[..this*.count]);
+    this*.places = [0].repeat(1024);
+    for k: in 0..this*.count {
+        at := usize.from(u32.wrapping.mul(this*.colours[k], CACHE_HASH) >> 22);
+        while this*.places[at] != 0 { at = (at + 1) & 1023 }
+        this*.places[at] = u16.truncate(k + 1);
+    }
+    return true;
+};
+
+// log2 of how many pixels are in one, as their places in the palette.
+Palette.packed := proc(this: *Self) -> u32 {
+    return 3 if this*.count <= 2 else 2 if this*.count <= 4 else 1 if this*.count <= 16 else 0;
+};
+
+// Codes `pixels`, a picture `w` wide, as `kind` has it. They are not what
+// they were after it, but for `.plain` and `.palette`.
+code_as := proc(a: Allocator, out: *mut Sink, pixels: *mut []u32, w: usize, kind: Kind, palette: *Palette, effort: Effort) -> Result(AllocError) {
+    h := pixels.len / w;
+    small := effort_of(.default);
+    switch kind {
+        .plain do {
+            try out.put(0, 1);
+            return code_pixels(a, out, pixels, w, effort, true);
+        }
+        .palette do {
+            n := palette*.count;
+            try out.put(1 | 3 << 1 | u32.truncate(n - 1) << 3, 11);
+            steps: [256]u32 = undefined;
+            for k: in 0..n { steps[k] = palette*.colours[k] if k == 0 else apart(palette*.colours[k], palette*.colours[k - 1]) }
+            try code_pixels(a, out, steps&[..n], n, small, false);
+            try out.put(0, 1);
+            side := palette.packed();
+            across := tiles(w, side);
+            left := try a.alloc(u32, across * h);
+            defer a.free(left);
+            each := u32.from(8) >> side;
+            for y: in 0..h {
+                row := pixels[y * w..(y + 1) * w];
+                for o: in left[y * across..(y + 1) * across], x: in 0.. {
+                    all: u32 = 0;
+                    for k: in x << usize.from(side)..std.math.min((x + 1) << usize.from(side), w) {
+                        index := u32.from(palette*.places[palette.place(row[k]*)]) - 1;
+                        all |= index << (each * u32.truncate(k & ((usize.from(1) << usize.from(side)) - 1)));
+                    }
+                    o* = 0xff000000 | all << 8;
+                }
+            }
+            return code_pixels(a, out, left, across, effort, true);
+        }
+        .green, .apart, .alone do { }
+    }
+    if kind != .alone {
+        try out.put(1 | 2 << 1, 3);
+        take_green(pixels);
+    }
+    if kind == .green {
+        try out.put(0, 1);
+        return code_pixels(a, out, pixels, w, effort, true);
+    }
+    left := try a.alloc(u32, pixels.len);
+    defer a.free(left);
+    side := effort.side;
+    while tiles(w, side) * tiles(h, side) > effort.tiles and side < 9 { side += 1 }
+    try out.put(1 | 0 << 1 | (side - 2) << 3, 6);
+    modes := try tell_apart(a, pixels, w, h, side, effort.predictors, left);
+    defer a.free(modes);
+    try code_pixels(a, out, modes, tiles(w, side), small, false);
+    try out.put(1 | 1 << 1 | (side - 2) << 3, 6);
+    tints := try take_tints(a, left, w, h, side, effort.search);
+    defer a.free(tints);
+    try code_pixels(a, out, tints, tiles(w, side), small, false);
+    try out.put(0, 1);
+    return code_pixels(a, out, left, w, effort, true);
+};
+
+// Whether red and blue rise and fall with green, as in most photos: in a
+// normal map each is something of its own. (By what is left of some rows
+// when each pixel is told apart from the one before.)
+goes_with_green := proc(pixels: *[]u32, w: usize) -> bool {
+    counts: [4][256]u32 = [[0].repeat(256)].repeat(4);
+    h := pixels.len / w;
+    rows := std.math.clamp((1 << 16) / w, 1, h);
+    for k: in 0..rows {
+        row := pixels[(2 * k + 1) * h / (2 * rows) * w..][..w];
+        for p: in row[..w - 1], q: in row[1..] {
+            d := apart(q*, p*);
+            red := d >> 16;
+            green := d >> 8;
+            counts[0][usize.from(red & 255)] += 1;
+            counts[1][usize.from(d & 255)] += 1;
+            counts[2][usize.from(u32.wrapping.sub(red, green) & 255)] += 1;
+            counts[3][usize.from(u32.wrapping.sub(d, green) & 255)] += 1;
+        }
+    }
+    bits: [4]f32 = undefined;
+    for c: in counts&, b: in bits mut& { b* = part_bits(c, null) }
+    return bits[2] + bits[3] <= bits[0] + bits[1];
+};
+
+// What to do to the pixels: a photo is told apart, and for a drawing or a
+// page a part of it is coded each way, to see (a small picture whole).
+choose_kind := proc(a: Allocator, pixels: *[]u32, w: usize, palette: ?*Palette, effort: Effort) -> Result(AllocError, Kind) {
+    h := pixels.len / w;
+    same_as_left: usize = 0;
+    for p: in pixels[..pixels.len - 1], q: in pixels[1..] {
+        if p* == q* { same_as_left += 1 }
+    }
+    told: Kind = .apart if goes_with_green(pixels, w) else .alone;
+    small := pixels.len <= 1 << 12;
+    if palette == null and same_as_left < pixels.len / 8 and !small { return told }
+    // up to 16 bands of 32 rows
+    BAND := 32;
+    bands := std.math.min(h / BAND, std.math.clamp((1 << 17) / (w * BAND), 1, 16));
+    part := pixels;
+    room: *mut []u32 = std.mem.empty(u32);
+    defer a.free(room);
+    if bands * BAND < h and bands > 0 {
+        room = try a.alloc(u32, bands * BAND * w);
+        for k: in 0..bands {
+            from := (h - BAND) * (2 * k + 1) / (2 * bands) * w;
+            std.mem.copy(room[k * BAND * w..(k + 1) * BAND * w], pixels[from..from + BAND * w]);
+        }
+        part = room;
+    }
+    copy := try a.alloc(u32, part.len);
+    defer a.free(copy);
+    none := Palette{ };
+    best := told;
+    least := usize.max;
+    kinds: [4]Kind = [.palette, .plain, .green, told];
+    for kind: in kinds& {
+        if (kind* == .palette) == (palette == null) and kind* != told { continue }
+        std.mem.copy(copy, part);
+        trial := Sink{ .a = a };
+        defer trial mut&.drop();
+        try code_as(a, trial mut&, copy, w, kind*, palette? orelse none&, effort if small else effort_of(.fast));
+        if trial.out.elems.len < least {
+            least = trial.out.elems.len;
+            best = kind*;
+        }
+    }
+    return best;
+};
+
+// An image stream: what is done to the pixels first, and those. (They are
+// not what they were after it.)
+encode_stream := proc(a: Allocator, out: *mut Sink, pixels: *mut []u32, w: usize, level: Level) -> Result(AllocError) {
+    room := Palette{ };
+    palette: ?*Palette = null;
+    if room mut&.fill(pixels) { palette = room& }
+    kind := try choose_kind(a, pixels, w, palette, effort_of(level));
+    return code_as(a, out, pixels, w, kind, room&, effort_of(level));
+};
+
+// A VP8L chunk's data: the size of the picture, whether it has opacity, and
+// the stream.
+encode := proc(a: Allocator, out: *mut Sink, pixels: *mut []u32, w: usize, h: usize, opaque: bool, level: Level) -> Result(AllocError) {
+    try out.put(0x2f, 8);
+    try out.put(u32.truncate(w - 1), 14);
+    try out.put(u32.truncate(h - 1), 14);
+    try out.put(0 if opaque else 1, 1);
+    try out.put(0, 3);
+    try encode_stream(a, out, pixels, w, level);
+    return out.finish();
+};
