@@ -19,7 +19,7 @@ never does.
   Nox's library has now, and `.best` makes files up to a sixth smaller.
 - **Animations one frame at a time**: `image.frames(a, bytes)`, in the memory of
   one picture, with the part that each frame changes. GIFs are read three times
-  as fast as before, lossy WebPs in a sixth less time.
+  as fast as before, lossy WebPs in 60 % of the time.
 - **`image.thumbnail(a, bytes, side)`** makes a small picture of any file,
   and reads a JPEG at a fraction of its size for it. `image.jpeg.decode_at`
   gives a whole JPEG at a half, a quarter or an eighth.

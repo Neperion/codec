@@ -147,8 +147,8 @@ call with an allocator its thread may use.
   upsampled as libwebp's "fancy" upsampler), opacity beside lossy
   pictures (plain or lossless, with its filters), animations composed as
   libwebp's WebPAnimDecoder does. Pixel for pixel what libwebp gives, a
-  1080p picture in about 40 ms (-O fast). VP8's tables come from libwebp
-  (`image/LICENSE-libwebp`).
+  1080p photo in about 16 ms, a lossless one in 57 (-O fast; libwebp 14 and
+  50). VP8's tables come from libwebp (`image/LICENSE-libwebp`).
 - TGA: palette, true colour and grey, 8 to 32 bits, run-length coded or
   not, any corner first; written run-length coded with a TGA 2 footer.
   Opacity is what the file says, 0 all over too; 32-bit files whose
